@@ -1,0 +1,1135 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  Download,
+  Maximize2,
+  MousePointer2,
+  RotateCw,
+  Trash2,
+  Waypoints,
+  ZoomIn,
+  ZoomOut,
+  Zap,
+} from 'lucide-react';
+import { COMPONENT_LIBRARY } from '../../data/components';
+import {
+  BREADBOARD_COLS,
+  buildBreadboardConnectivity,
+  formatHoleLabel,
+  getComponentPinHoles,
+  makeMainHoleId,
+  makeRailHoleId,
+  parseMainHoleId,
+  parseRailHoleId,
+  RAIL_COLS,
+  ROW_LETTERS,
+} from '../../engine/breadboard';
+import {
+  formatCapacitance,
+  formatInductance,
+  formatResistance,
+  getCapacitor3DigitCode,
+  getResistorColorBands,
+} from '../../engine/colorCode';
+import { HoleId, PlacedComponent, WireColor } from '../../engine/types';
+import { useLabStore } from '../../store/labStore';
+
+// Breadboard SVG geometry constants
+const PITCH = 18;
+const BOARD_PAD_X = 48;
+const BOARD_PAD_Y = 34;
+const BOARD_W = BOARD_PAD_X * 2 + (BREADBOARD_COLS - 1) * PITCH; // ~1212
+const RAIL_TOP_POS_Y = BOARD_PAD_Y + 14;
+const RAIL_TOP_NEG_Y = BOARD_PAD_Y + 32;
+const MAIN_TOP_Y = BOARD_PAD_Y + 66; // rows 0..4 (a..e)
+const TRENCH_GAP = 32; // central IC gap between row 4 (e) and row 5 (f)
+const MAIN_BOT_Y = MAIN_TOP_Y + 4 * PITCH + TRENCH_GAP; // rows 5..9 (f..j)
+const RAIL_BOT_POS_Y = MAIN_BOT_Y + 4 * PITCH + 34;
+const RAIL_BOT_NEG_Y = RAIL_BOT_POS_Y + 18;
+const BOARD_H = RAIL_BOT_NEG_Y + 32;
+
+const WIRE_COLORS: { hex: WireColor; name: string }[] = [
+  { hex: '#ef4444', name: 'Red (+V)' },
+  { hex: '#1e293b', name: 'Black (GND)' },
+  { hex: '#eab308', name: 'Yellow' },
+  { hex: '#22c55e', name: 'Green' },
+  { hex: '#3b82f6', name: 'Blue' },
+  { hex: '#f97316', name: 'Orange' },
+  { hex: '#06b6d4', name: 'Cyan' },
+  { hex: '#e2e8f0', name: 'White' },
+];
+
+export function holeToXY(holeId: HoleId): { x: number; y: number } {
+  const main = parseMainHoleId(holeId);
+  if (main) {
+    const x = BOARD_PAD_X + (main.col - 1) * PITCH;
+    const y =
+      main.row < 5
+        ? MAIN_TOP_Y + main.row * PITCH
+        : MAIN_BOT_Y + (main.row - 5) * PITCH;
+    return { x, y };
+  }
+  const rail = parseRailHoleId(holeId);
+  if (rail) {
+    const x = BOARD_PAD_X + (rail.col - 1) * PITCH;
+    const yMap = {
+      'top+': RAIL_TOP_POS_Y,
+      'top-': RAIL_TOP_NEG_Y,
+      'bot+': RAIL_BOT_POS_Y,
+      'bot-': RAIL_BOT_NEG_Y,
+    };
+    return { x, y: yMap[rail.rail] };
+  }
+  return { x: BOARD_PAD_X, y: MAIN_TOP_Y };
+}
+
+function xyToNearestMainHole(x: number, y: number): { col: number; row: number } {
+  const col = Math.max(1, Math.min(BREADBOARD_COLS, Math.round((x - BOARD_PAD_X) / PITCH) + 1));
+  const midY = (MAIN_TOP_Y + 4 * PITCH + MAIN_BOT_Y) / 2;
+  let row: number;
+  if (y < midY) {
+    row = Math.max(0, Math.min(4, Math.round((y - MAIN_TOP_Y) / PITCH)));
+  } else {
+    row = Math.max(5, Math.min(9, 5 + Math.round((y - MAIN_BOT_Y) / PITCH)));
+  }
+  return { col, row };
+}
+
+export const BreadboardCanvas: React.FC = () => {
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const {
+    components,
+    wires,
+    selectedComponentId,
+    selectedWireId,
+    activeTool,
+    wireColor,
+    pendingWireStart,
+    hoveredHole,
+    currentFlowMode,
+    showVoltageOverlay,
+    dmm,
+    scope,
+    simulation,
+    theme,
+    setActiveTool,
+    setWireColor,
+    setHoveredHole,
+    setShowVoltageOverlay,
+    selectComponent,
+    selectWire,
+    addComponent,
+    moveComponent,
+    rotateComponent,
+    removeComponent,
+    handleHoleClick,
+    cancelWire,
+    removeWire,
+    updateComponentProps,
+    pushToast,
+  } = useLabStore();
+
+  const [zoom, setZoom] = useState(1.0);
+  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [isPanning, setIsPanning] = useState(false);
+  const panStart = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
+  const [draggingCompId, setDraggingCompId] = useState<string | null>(null);
+  const [cursorSvg, setCursorSvg] = useState<{ x: number; y: number } | null>(null);
+
+  const isDark =
+    theme === 'dark' ||
+    (theme === 'system' &&
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-color-scheme: dark)').matches);
+
+  // Build connectivity for hover node highlighting
+  const conn = useMemo(
+    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY),
+    [components, wires]
+  );
+
+  const highlightedHoles = useMemo(() => {
+    if (!hoveredHole) return new Set<HoleId>();
+    const allKnown = Object.keys(conn.holeToNode);
+    return new Set(conn.getConnectedHoles(hoveredHole, allKnown));
+  }, [hoveredHole, conn]);
+
+  const clientToSvgCoords = (clientX: number, clientY: number) => {
+    const svg = svgRef.current;
+    if (!svg) return { x: 0, y: 0 };
+    const pt = svg.createSVGPoint();
+    pt.x = clientX;
+    pt.y = clientY;
+    const ctm = svg.getScreenCTM();
+    if (!ctm) return { x: 0, y: 0 };
+    const local = pt.matrixTransform(ctm.inverse());
+    return { x: local.x, y: local.y };
+  };
+
+  const handleWheel = (e: React.WheelEvent) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.1 : 0.91;
+    setZoom((z) => Math.max(0.55, Math.min(2.6, Number((z * factor).toFixed(2)))));
+  };
+
+  const handlePointerDownCanvas = (e: React.PointerEvent) => {
+    if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+      setIsPanning(true);
+      panStart.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
+      return;
+    }
+    if (e.target === svgRef.current || (e.target as Element).getAttribute('data-bg') === 'true') {
+      selectComponent(null);
+      selectWire(null);
+      if (pendingWireStart) cancelWire();
+    }
+  };
+
+  const handlePointerMoveCanvas = (e: React.PointerEvent) => {
+    if (isPanning) {
+      setPan({
+        x: panStart.current.panX + (e.clientX - panStart.current.x),
+        y: panStart.current.panY + (e.clientY - panStart.current.y),
+      });
+      return;
+    }
+    const coords = clientToSvgCoords(e.clientX, e.clientY);
+    if (pendingWireStart) {
+      setCursorSvg(coords);
+    }
+    if (draggingCompId) {
+      const { col, row } = xyToNearestMainHole(coords.x, coords.y);
+      moveComponent(draggingCompId, col, row);
+    }
+  };
+
+  const handlePointerUpCanvas = () => {
+    setIsPanning(false);
+    setDraggingCompId(null);
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    const compType = e.dataTransfer.getData('application/x-voltbench-comp');
+    if (!compType || !(compType in COMPONENT_LIBRARY)) return;
+    const coords = clientToSvgCoords(e.clientX, e.clientY);
+    const { col, row } = xyToNearestMainHole(coords.x, coords.y);
+    addComponent(compType as keyof typeof COMPONENT_LIBRARY, col, row);
+    pushToast('info', `Placed ${COMPONENT_LIBRARY[compType as keyof typeof COMPONENT_LIBRARY].shortName} at ${ROW_LETTERS[row].toUpperCase()}${col}`);
+  };
+
+  const exportSvgImage = () => {
+    if (!svgRef.current) return;
+    const xml = new XMLSerializer().serializeToString(svgRef.current);
+    const blob = new Blob([xml], { type: 'image/svg+xml;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `voltbench-breadboard-${Date.now()}.svg`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast('success', 'Exported breadboard circuit SVG.');
+  };
+
+  const renderComponentVisual = (comp: PlacedComponent) => {
+    const def = COMPONENT_LIBRARY[comp.type];
+    if (!def) return null;
+    const pinHoles = getComponentPinHoles(comp, def);
+    const pinCoords = Object.entries(pinHoles).map(([pid, h]) => ({
+      pid,
+      hole: h,
+      ...holeToXY(h),
+    }));
+    const isSelected = selectedComponentId === comp.id;
+    const simComp = simulation.components[comp.id];
+
+    const xs = pinCoords.map((p) => p.x);
+    const ys = pinCoords.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    const cx = (minX + maxX) / 2;
+    const cy = (minY + maxY) / 2;
+
+    const p0 = pinCoords[0];
+    const p1 = pinCoords[1];
+    const angleDeg =
+      p0 && p1 ? (Math.atan2(p1.y - p0.y, p1.x - p0.x) * 180) / Math.PI : 0;
+
+    return (
+      <g
+        key={comp.id}
+        className="cursor-grab active:cursor-grabbing"
+        onPointerDown={(e) => {
+          e.stopPropagation();
+          if (activeTool === 'select') {
+            selectComponent(comp.id);
+            setDraggingCompId(comp.id);
+          }
+        }}
+        onDoubleClick={(e) => {
+          e.stopPropagation();
+          if (comp.type === 'switch_spst' || comp.type === 'push_button') {
+            updateComponentProps(comp.id, { closed: !comp.props.closed });
+          } else if (comp.type === 'switch_spdt') {
+            updateComponentProps(comp.id, {
+              spdtThrow: comp.props.spdtThrow === 'A' ? 'B' : 'A',
+            });
+          } else {
+            rotateComponent(comp.id);
+          }
+        }}
+      >
+        {/* Selection bounding halo */}
+        {isSelected && (
+          <rect
+            x={minX - 10}
+            y={minY - 12}
+            width={Math.max(24, maxX - minX + 20)}
+            height={Math.max(24, maxY - minY + 24)}
+            rx={5}
+            fill="rgba(20, 184, 166, 0.12)"
+            stroke="#14b8a6"
+            strokeWidth={1.5}
+            strokeDasharray="4 2"
+          />
+        )}
+
+        {/* Metallic component leads to breadboard holes */}
+        {!def.isDip &&
+          pinCoords.map((p) => (
+            <g key={p.pid}>
+              <line
+                x1={p.x}
+                y1={p.y}
+                x2={cx}
+                y2={cy}
+                stroke={isDark ? '#94a3b8' : '#64748b'}
+                strokeWidth={2}
+              />
+              <circle cx={p.x} cy={p.y} r={3.2} fill="#cbd5e1" stroke="#334155" strokeWidth={0.8} />
+            </g>
+          ))}
+
+        {/* Specific component graphics */}
+        {(comp.type === 'resistor' || comp.type === 'variable_resistor') && (() => {
+          const bands = getResistorColorBands(comp.props.resistance ?? 1000);
+          return (
+            <g transform={`translate(${cx}, ${cy}) rotate(${angleDeg})`}>
+              <rect
+                x={-20}
+                y={-6.5}
+                width={40}
+                height={13}
+                rx={4}
+                fill={comp.type === 'variable_resistor' ? '#2563eb' : '#d6b98c'}
+                stroke="#475569"
+                strokeWidth={1}
+              />
+              {comp.type === 'resistor' ? (
+                <>
+                  <rect x={-13} y={-6} width={3.5} height={12} fill={bands[0]} />
+                  <rect x={-6} y={-6} width={3.5} height={12} fill={bands[1]} />
+                  <rect x={1} y={-6} width={3.5} height={12} fill={bands[2]} />
+                  <rect x={10} y={-6} width={3.5} height={12} fill={bands[3]} />
+                </>
+              ) : (
+                <>
+                  <line x1={-12} y1={9} x2={12} y2={-9} stroke="#f59e0b" strokeWidth={1.8} />
+                  <polygon points="12,-9 6,-8 10,-3" fill="#f59e0b" />
+                </>
+              )}
+            </g>
+          );
+        })()}
+
+        {comp.type === 'potentiometer' && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            <rect x={-16} y={-12} width={32} height={24} rx={4} fill="#1d4ed8" stroke="#93c5fd" strokeWidth={1} />
+            <circle cx={0} cy={0} r={7} fill="#e2e8f0" stroke="#334155" strokeWidth={1} />
+            <line
+              x1={0}
+              y1={0}
+              x2={Math.cos(((comp.props.wiper ?? 0.5) * 240 - 210) * (Math.PI / 180)) * 5.5}
+              y2={Math.sin(((comp.props.wiper ?? 0.5) * 240 - 210) * (Math.PI / 180)) * 5.5}
+              stroke="#0f172a"
+              strokeWidth={2}
+            />
+          </g>
+        )}
+
+        {comp.type === 'capacitor_ceramic' && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            <circle r={10} fill="#d97706" stroke="#78350f" strokeWidth={1.2} />
+            <text textAnchor="middle" dy={3.5} fontSize={7.5} fontWeight={700} fill="#fff">
+              {getCapacitor3DigitCode(comp.props.capacitance ?? 1e-7)}
+            </text>
+          </g>
+        )}
+
+        {comp.type === 'capacitor_electrolytic' && (
+          <g transform={`translate(${cx}, ${cy}) rotate(${angleDeg})`}>
+            <rect x={-11} y={-11} width={22} height={22} rx={11} fill="#1e293b" stroke="#64748b" strokeWidth={1.2} />
+            <path d="M 4 -10 A 10 10 0 0 1 4 10 L 4 -10 Z" fill="#cbd5e1" />
+            <text x={-6} y={3} fontSize={8} fontWeight={700} fill="#ef4444">+</text>
+            <text x={5} y={3} fontSize={8} fontWeight={700} fill="#0f172a">−</text>
+          </g>
+        )}
+
+        {comp.type === 'inductor' && (
+          <g transform={`translate(${cx}, ${cy}) rotate(${angleDeg})`}>
+            <rect x={-20} y={-6} width={40} height={12} rx={5} fill="#0f766e" stroke="#134e4a" strokeWidth={1} />
+            <path d="M -14 0 Q -10 -7 -6 0 Q -2 -7 2 0 Q 6 -7 10 0 Q 14 -7 18 0" fill="none" stroke="#99f6e4" strokeWidth={1.5} />
+          </g>
+        )}
+
+        {(comp.type === 'diode_si' || comp.type === 'diode_zener' || comp.type === 'photodiode') && (
+          <g transform={`translate(${cx}, ${cy}) rotate(${angleDeg})`}>
+            <rect
+              x={-16}
+              y={-6.5}
+              width={32}
+              height={13}
+              rx={2.5}
+              fill={comp.type === 'diode_zener' ? '#b45309' : '#18181b'}
+              stroke="#64748b"
+              strokeWidth={1}
+            />
+            {/* Cathode polarity band */}
+            <rect
+              x={8}
+              y={-6}
+              width={4.5}
+              height={12}
+              fill={comp.type === 'diode_zener' ? '#18181b' : '#e2e8f0'}
+            />
+            <text x={-12} y={3} fontSize={6.5} fill="#94a3b8" fontWeight={600}>A</text>
+            <text x={1} y={3} fontSize={6.5} fill="#cbd5e1" fontWeight={600}>K</text>
+          </g>
+        )}
+
+        {comp.type === 'led' && (() => {
+          const colorMap: Record<string, string> = {
+            red: '#ef4444',
+            green: '#22c55e',
+            yellow: '#eab308',
+            blue: '#3b82f6',
+            white: '#f8fafc',
+          };
+          const ledHex = colorMap[comp.props.ledColor ?? 'red'] ?? '#ef4444';
+          const bright = simComp?.ledBrightness ?? 0;
+          return (
+            <g transform={`translate(${cx}, ${cy})`}>
+              {bright > 0.05 && (
+                <circle
+                  r={14 + bright * 8}
+                  fill={ledHex}
+                  opacity={0.18 + bright * 0.35}
+                />
+              )}
+              <circle
+                r={9.5}
+                fill={ledHex}
+                fillOpacity={0.35 + bright * 0.65}
+                stroke={ledHex}
+                strokeWidth={1.5}
+              />
+              <circle cx={-3} cy={-3} r={2.5} fill="#ffffff" opacity={0.6} />
+            </g>
+          );
+        })()}
+
+        {(comp.type === 'bjt_npn' || comp.type === 'bjt_pnp' || comp.type === 'jfet_n' || comp.type === 'mosfet_n' || comp.type === 'lm35') && (
+          <g transform={`translate(${cx}, ${cy - 4})`}>
+            <path
+              d="M -18 4 L -18 -6 A 18 11 0 0 1 18 -6 L 18 4 Z"
+              fill={comp.type === 'jfet_n' ? '#334155' : '#1e293b'}
+              stroke="#94a3b8"
+              strokeWidth={1.1}
+            />
+            <text textAnchor="middle" y={-3} fontSize={7.5} fontWeight={600} fill="#e2e8f0">
+              {comp.props.partNumber ?? def.shortName}
+            </text>
+            {pinCoords.map((p) => (
+              <text
+                key={p.pid}
+                x={p.x - cx}
+                y={14}
+                textAnchor="middle"
+                fontSize={7}
+                fontWeight={700}
+                fill="#14b8a6"
+              >
+                {p.pid.toUpperCase()}
+              </text>
+            ))}
+          </g>
+        )}
+
+        {def.isDip && (
+          <g>
+            {/* DIP-8 / myRIO package straddling central IC trench */}
+            <rect
+              x={minX - 6}
+              y={minY + 3}
+              width={maxX - minX + 12}
+              height={maxY - minY - 6}
+              rx={3}
+              fill={comp.type === 'myrio' ? '#0f172a' : '#18181b'}
+              stroke={comp.type === 'myrio' ? '#14b8a6' : '#64748b'}
+              strokeWidth={1.4}
+            />
+            {/* Pin 1 orientation notch on left */}
+            <path
+              d={`M ${minX - 6} ${cy - 6} A 6 6 0 0 1 ${minX - 6} ${cy + 6}`}
+              fill="#334155"
+            />
+            <circle cx={minX + 1} cy={maxY - 9} r={2} fill="#94a3b8" />
+            <text
+              x={cx}
+              y={cy + 3}
+              textAnchor="middle"
+              fontSize={9}
+              fontWeight={700}
+              fill={comp.type === 'myrio' ? '#2dd4bf' : '#e2e8f0'}
+              fontFamily="JetBrains Mono, monospace"
+            >
+              {comp.props.partNumber ?? def.shortName}
+            </text>
+            {pinCoords.map((p) => (
+              <g key={p.pid}>
+                <rect
+                  x={p.x - 2.5}
+                  y={p.y - 2.5}
+                  width={5}
+                  height={5}
+                  rx={1}
+                  fill="#cbd5e1"
+                  stroke="#475569"
+                  strokeWidth={0.7}
+                />
+              </g>
+            ))}
+          </g>
+        )}
+
+        {(comp.type === 'dc_supply_tap' || comp.type === 'battery' || comp.type === 'func_gen_tap' || comp.type === 'ac_transformer') && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            <rect
+              x={-(maxX - minX) / 2 - 4}
+              y={-11}
+              width={maxX - minX + 8}
+              height={22}
+              rx={4}
+              fill={
+                comp.type === 'ac_transformer'
+                  ? '#0f766e'
+                  : comp.type === 'func_gen_tap'
+                    ? '#b45309'
+                    : '#1e293b'
+              }
+              stroke="#94a3b8"
+              strokeWidth={1.2}
+            />
+            <text textAnchor="middle" y={3.5} fontSize={8} fontWeight={700} fill="#f8fafc" fontFamily="JetBrains Mono, monospace">
+              {comp.label}
+            </text>
+          </g>
+        )}
+
+        {comp.type === 'ground' && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            <line x1={0} y1={0} x2={0} y2={8} stroke="#14b8a6" strokeWidth={2} />
+            <line x1={-9} y1={8} x2={9} y2={8} stroke="#14b8a6" strokeWidth={2} />
+            <line x1={-6} y1={12} x2={6} y2={12} stroke="#14b8a6" strokeWidth={1.8} />
+            <line x1={-3} y1={16} x2={3} y2={16} stroke="#14b8a6" strokeWidth={1.5} />
+          </g>
+        )}
+
+        {(comp.type === 'switch_spst' || comp.type === 'push_button' || comp.type === 'switch_spdt') && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            <rect x={-16} y={-9} width={32} height={18} rx={3} fill="#334155" stroke="#94a3b8" strokeWidth={1} />
+            <circle
+              cx={comp.props.closed || comp.props.spdtThrow === 'A' ? -6 : 6}
+              cy={0}
+              r={5}
+              fill={comp.props.closed ? '#22c55e' : '#ef4444'}
+            />
+          </g>
+        )}
+
+        {(comp.type === 'ldr' || comp.type === 'thermistor_ntc') && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            <circle r={11} fill={comp.type === 'ldr' ? '#7c2d12' : '#1e3a8a'} stroke="#f59e0b" strokeWidth={1.3} />
+            <path d="M -7 -2 L -3 3 L 1 -3 L 5 3 L 7 -1" fill="none" stroke="#fde68a" strokeWidth={1.4} />
+          </g>
+        )}
+
+        {(comp.type === 'lamp' || comp.type === 'buzzer' || comp.type === 'hc05') && (
+          <g transform={`translate(${cx}, ${cy})`}>
+            {comp.type === 'buzzer' && simComp?.buzzerOn && (
+              <circle r={18} fill="#ef4444" opacity={0.25} />
+            )}
+            <rect
+              x={comp.type === 'hc05' ? -28 : -14}
+              y={-11}
+              width={comp.type === 'hc05' ? 56 : 28}
+              height={22}
+              rx={comp.type === 'hc05' ? 3 : 11}
+              fill={comp.type === 'hc05' ? '#1e40af' : '#18181b'}
+              stroke={simComp?.buzzerOn ? '#ef4444' : '#94a3b8'}
+              strokeWidth={1.4}
+            />
+            <text textAnchor="middle" y={3} fontSize={7.5} fontWeight={700} fill="#f8fafc">
+              {comp.type === 'hc05' ? 'HC-05 BT' : comp.type === 'buzzer' ? (simComp?.buzzerOn ? 'BEEP!' : 'BUZ') : 'LAMP'}
+            </text>
+          </g>
+        )}
+
+        {/* Component designator & value label */}
+        <text
+          x={cx}
+          y={minY - 12}
+          textAnchor="middle"
+          fontSize={9}
+          fontWeight={600}
+          fill={isSelected ? '#14b8a6' : isDark ? '#cbd5e1' : '#334155'}
+          fontFamily="JetBrains Mono, monospace"
+          className="pointer-events-none select-none"
+        >
+          {comp.label}
+          {comp.type === 'resistor' || comp.type === 'variable_resistor'
+            ? ` ${formatResistance(comp.props.resistance ?? 1000)}`
+            : comp.type === 'capacitor_ceramic' || comp.type === 'capacitor_electrolytic'
+              ? ` ${formatCapacitance(comp.props.capacitance ?? 1e-6)}`
+              : comp.type === 'inductor'
+                ? ` ${formatInductance(comp.props.inductance ?? 10e-3)}`
+                : ''}
+        </text>
+      </g>
+    );
+  };
+
+  // Render probe markers
+  const renderProbe = (hole: HoleId | null, label: string, color: string) => {
+    if (!hole) return null;
+    const { x, y } = holeToXY(hole);
+    return (
+      <g key={label} className="pointer-events-none">
+        <circle cx={x} cy={y} r={6} fill={color} fillOpacity={0.25} stroke={color} strokeWidth={1.8} />
+        <line x1={x} y1={y - 6} x2={x + 12} y2={y - 22} stroke={color} strokeWidth={2.5} strokeLinecap="round" />
+        <rect x={x + 8} y={y - 34} width={34} height={15} rx={3} fill={color} />
+        <text
+          x={x + 25}
+          y={y - 23.5}
+          textAnchor="middle"
+          fontSize={8.5}
+          fontWeight={700}
+          fill="#ffffff"
+          fontFamily="JetBrains Mono, monospace"
+        >
+          {label}
+        </text>
+      </g>
+    );
+  };
+
+  const boardBg = isDark ? '#161b24' : '#f3f0e7';
+  const boardStroke = isDark ? '#2a3342' : '#d5cfc0';
+  const holeFill = isDark ? '#0b0e14' : '#3a3832';
+  const trenchFill = isDark ? '#0e1219' : '#e5e0d3';
+  const textSilk = isDark ? '#64748b' : '#78716c';
+
+  return (
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-bench-bg">
+      {/* Compact Breadboard Floating Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bench-border bg-bench-surface px-3 py-1.5 text-xs">
+        <div className="flex items-center gap-1">
+          <button
+            onClick={() => setActiveTool('select')}
+            className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium transition-colors ${
+              activeTool === 'select'
+                ? 'bg-bench-accent text-white'
+                : 'text-bench-muted hover:bg-bench-elevated hover:text-bench-ink'
+            }`}
+            title="Select & Move Components (V)"
+          >
+            <MousePointer2 className="h-3.5 w-3.5" />
+            Select
+          </button>
+          <button
+            onClick={() => setActiveTool('wire')}
+            className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium transition-colors ${
+              activeTool === 'wire'
+                ? 'bg-bench-accent text-white'
+                : 'text-bench-muted hover:bg-bench-elevated hover:text-bench-ink'
+            }`}
+            title="Connect Jumper Wire (W)"
+          >
+            <Waypoints className="h-3.5 w-3.5" />
+            Wire
+          </button>
+
+          {/* Wire colour swatches */}
+          <div className="ml-1 flex items-center gap-1 border-l border-bench-border pl-2">
+            {WIRE_COLORS.map((wc) => (
+              <button
+                key={wc.hex}
+                onClick={() => {
+                  setWireColor(wc.hex);
+                  setActiveTool('wire');
+                }}
+                title={wc.name}
+                aria-label={`Wire colour ${wc.name}`}
+                className={`h-4 w-4 rounded-full border transition-transform ${
+                  wireColor === wc.hex
+                    ? 'scale-110 ring-2 ring-bench-accent ring-offset-1 ring-offset-bench-surface'
+                    : 'border-bench-border-strong hover:scale-105'
+                }`}
+                style={{ backgroundColor: wc.hex }}
+              />
+            ))}
+          </div>
+        </div>
+
+        {/* Context actions for selected component/wire + view tools */}
+        <div className="flex items-center gap-1.5">
+          {selectedComponentId && (
+            <>
+              <button
+                onClick={() => rotateComponent(selectedComponentId)}
+                className="flex items-center gap-1 rounded-sharp border border-bench-border px-2 py-1 text-bench-ink hover:bg-bench-elevated"
+                title="Rotate 90° (R)"
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+                Rotate
+              </button>
+              <button
+                onClick={() => removeComponent(selectedComponentId)}
+                className="flex items-center gap-1 rounded-sharp border border-bench-danger/40 px-2 py-1 text-bench-danger hover:bg-bench-danger/10"
+                title="Delete Component (Del)"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                Delete
+              </button>
+            </>
+          )}
+          {selectedWireId && (
+            <button
+              onClick={() => removeWire(selectedWireId)}
+              className="flex items-center gap-1 rounded-sharp border border-bench-danger/40 px-2 py-1 text-bench-danger hover:bg-bench-danger/10"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Remove Wire
+            </button>
+          )}
+
+          <button
+            onClick={() => setShowVoltageOverlay(!showVoltageOverlay)}
+            className={`flex items-center gap-1 rounded-sharp border px-2 py-1 transition-colors ${
+              showVoltageOverlay
+                ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+                : 'border-bench-border text-bench-muted hover:text-bench-ink'
+            }`}
+            title="Show simulated node voltages on breadboard"
+          >
+            <Zap className="h-3.5 w-3.5" />
+            Voltages
+          </button>
+
+          <div className="flex items-center rounded-sharp border border-bench-border bg-bench-panel">
+            <button
+              onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
+              className="p-1 text-bench-muted hover:text-bench-ink"
+              aria-label="Zoom out"
+            >
+              <ZoomOut className="h-3.5 w-3.5" />
+            </button>
+            <span className="px-1.5 font-mono text-[11px] tabular-nums text-bench-ink">
+              {Math.round(zoom * 100)}%
+            </span>
+            <button
+              onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.15).toFixed(2))))}
+              className="p-1 text-bench-muted hover:text-bench-ink"
+              aria-label="Zoom in"
+            >
+              <ZoomIn className="h-3.5 w-3.5" />
+            </button>
+            <button
+              onClick={() => {
+                setZoom(1.0);
+                setPan({ x: 0, y: 0 });
+              }}
+              className="border-l border-bench-border p-1 text-bench-muted hover:text-bench-ink"
+              title="Reset zoom & pan"
+              aria-label="Fit to screen"
+            >
+              <Maximize2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <button
+            onClick={exportSvgImage}
+            className="flex items-center gap-1 rounded-sharp border border-bench-border px-2 py-1 text-bench-muted hover:bg-bench-elevated hover:text-bench-ink"
+            title="Export breadboard circuit SVG"
+          >
+            <Download className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      </div>
+
+      {/* Active probe / wire status banner */}
+      {(activeTool !== 'select' || pendingWireStart) && (
+        <div className="flex items-center justify-between border-b border-bench-accent/30 bg-bench-accent-soft px-3 py-1 text-[11px] text-bench-ink">
+          <span>
+            {activeTool === 'wire'
+              ? pendingWireStart
+                ? `Click destination hole to connect from ${formatHoleLabel(pendingWireStart)} (Esc to cancel)`
+                : 'Wire Tool: Click a starting breadboard hole, then click a destination hole.'
+              : `Probe Placement: Click any breadboard hole to attach ${activeTool.replace('_', ' ').toUpperCase()}.`}
+          </span>
+          <button
+            onClick={() => {
+              cancelWire();
+              setActiveTool('select');
+            }}
+            className="font-medium text-bench-accent hover:underline"
+          >
+            Cancel
+          </button>
+        </div>
+      )}
+
+      {/* Main Interactive SVG Breadboard Viewport */}
+      <div
+        className="relative flex flex-1 items-center justify-center overflow-hidden select-none"
+        onWheel={handleWheel}
+        onDragOver={(e) => e.preventDefault()}
+        onDrop={handleDrop}
+      >
+        <svg
+          ref={svgRef}
+          viewBox={`0 0 ${BOARD_W} ${BOARD_H}`}
+          className="h-full w-full"
+          style={{
+            transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
+            transformOrigin: 'center center',
+          }}
+          onPointerDown={handlePointerDownCanvas}
+          onPointerMove={handlePointerMoveCanvas}
+          onPointerUp={handlePointerUpCanvas}
+          onPointerLeave={handlePointerUpCanvas}
+        >
+          {/* Subtle workspace dot grid */}
+          <rect
+            x={-200}
+            y={-200}
+            width={BOARD_W + 400}
+            height={BOARD_H + 400}
+            fill="transparent"
+            data-bg="true"
+          />
+
+          {/* 840-Point Breadboard Outer Chassis */}
+          <rect
+            x={10}
+            y={10}
+            width={BOARD_W - 20}
+            height={BOARD_H - 20}
+            rx={10}
+            fill={boardBg}
+            stroke={boardStroke}
+            strokeWidth={2}
+            data-bg="true"
+          />
+
+          {/* Top Power Rail Stripes (+ Red, - Blue) */}
+          <line x1={BOARD_PAD_X} y1={RAIL_TOP_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
+          <line x1={BOARD_PAD_X} y1={RAIL_TOP_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
+          <text x={28} y={RAIL_TOP_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
+          <text x={28} y={RAIL_TOP_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
+
+          {/* Bottom Power Rail Stripes */}
+          <line x1={BOARD_PAD_X} y1={RAIL_BOT_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
+          <line x1={BOARD_PAD_X} y1={RAIL_BOT_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
+          <text x={28} y={RAIL_BOT_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
+          <text x={28} y={RAIL_BOT_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
+
+          {/* Central DIP IC Isolation Trench */}
+          <rect
+            x={BOARD_PAD_X - 8}
+            y={MAIN_TOP_Y + 4 * PITCH + 9}
+            width={BOARD_W - 2 * BOARD_PAD_X + 16}
+            height={TRENCH_GAP - 18}
+            rx={3}
+            fill={trenchFill}
+            stroke={boardStroke}
+            strokeWidth={1}
+          />
+          <text
+            x={BOARD_W / 2}
+            y={MAIN_TOP_Y + 4 * PITCH + TRENCH_GAP / 2 + 3}
+            textAnchor="middle"
+            fontSize={8.5}
+            fontWeight={600}
+            fill={textSilk}
+            opacity={0.75}
+            fontFamily="JetBrains Mono, monospace"
+          >
+            VOLTBENCH 840-POINT SOLDERLESS BREADBOARD • CENTRAL IC ISOLATION CHANNEL
+          </text>
+
+          {/* Column Numbers (1..63) */}
+          {Array.from({ length: BREADBOARD_COLS }, (_, idx) => {
+            const col = idx + 1;
+            const x = BOARD_PAD_X + idx * PITCH;
+            const show = col === 1 || col % 5 === 0 || col === BREADBOARD_COLS;
+            if (!show) return null;
+            return (
+              <g key={`col-${col}`}>
+                <text x={x} y={MAIN_TOP_Y - 11} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                  {col}
+                </text>
+                <text x={x} y={MAIN_BOT_Y + 4 * PITCH + 18} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                  {col}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Row Letters (A..E, F..J) */}
+          {ROW_LETTERS.map((letter, rIdx) => {
+            const y = rIdx < 5 ? MAIN_TOP_Y + rIdx * PITCH + 3 : MAIN_BOT_Y + (rIdx - 5) * PITCH + 3;
+            return (
+              <g key={`row-${letter}`}>
+                <text x={28} y={y} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                  {letter.toUpperCase()}
+                </text>
+                <text x={BOARD_W - 28} y={y} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                  {letter.toUpperCase()}
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Power Rail Holes */}
+          {(['top+', 'top-', 'bot+', 'bot-'] as const).map((rail) =>
+            RAIL_COLS.map((col) => {
+              const hId = makeRailHoleId(rail, col);
+              const { x, y } = holeToXY(hId);
+              const isHi = highlightedHoles.has(hId);
+              const isPending = pendingWireStart === hId;
+              return (
+                <g
+                  key={hId}
+                  className="cursor-pointer"
+                  onMouseEnter={() => setHoveredHole(hId)}
+                  onMouseLeave={() => setHoveredHole(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleHoleClick(hId);
+                  }}
+                >
+                  {isHi && <circle cx={x} cy={y} r={6} fill="#14b8a6" opacity={0.28} />}
+                  <rect
+                    x={x - 3.2}
+                    y={y - 3.2}
+                    width={6.4}
+                    height={6.4}
+                    rx={1.2}
+                    fill={isPending ? '#f59e0b' : holeFill}
+                    stroke={isHi ? '#14b8a6' : boardStroke}
+                    strokeWidth={isHi ? 1.2 : 0.6}
+                  />
+                </g>
+              );
+            })
+          )}
+
+          {/* Main 63x10 Terminal Strip Holes */}
+          {Array.from({ length: BREADBOARD_COLS }, (_, cIdx) => {
+            const col = cIdx + 1;
+            return ROW_LETTERS.map((_, rIdx) => {
+              const hId = makeMainHoleId(col, rIdx);
+              const { x, y } = holeToXY(hId);
+              const isHi = highlightedHoles.has(hId);
+              const isPending = pendingWireStart === hId;
+              return (
+                <g
+                  key={hId}
+                  className="cursor-pointer"
+                  onMouseEnter={() => setHoveredHole(hId)}
+                  onMouseLeave={() => setHoveredHole(null)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handleHoleClick(hId);
+                  }}
+                >
+                  {isHi && <circle cx={x} cy={y} r={6.2} fill="#14b8a6" opacity={0.26} />}
+                  <rect
+                    x={x - 3.4}
+                    y={y - 3.4}
+                    width={6.8}
+                    height={6.8}
+                    rx={1.2}
+                    fill={isPending ? '#f59e0b' : holeFill}
+                    stroke={isHi ? '#14b8a6' : boardStroke}
+                    strokeWidth={isHi ? 1.3 : 0.6}
+                  />
+                </g>
+              );
+            });
+          })}
+
+          {/* Jumper Wires */}
+          {wires.map((w) => {
+            const p1 = holeToXY(w.from);
+            const p2 = holeToXY(w.to);
+            const dx = p2.x - p1.x;
+            const dy = p2.y - p1.y;
+            const dist = Math.hypot(dx, dy);
+            const arch = Math.min(42, Math.max(12, dist * 0.16));
+            const mx = (p1.x + p2.x) / 2;
+            const my = (p1.y + p2.y) / 2 - arch;
+            const dPath = `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`;
+            const isSel = selectedWireId === w.id;
+            const iWire = simulation.wireCurrents[w.id] ?? 0;
+            const hasFlow = currentFlowMode !== 'off' && Math.abs(iWire) > 1e-5;
+            const flowClass =
+              (iWire >= 0 && currentFlowMode === 'conventional') ||
+              (iWire < 0 && currentFlowMode === 'electron')
+                ? 'animate-current-fwd'
+                : 'animate-current-rev';
+
+            return (
+              <g
+                key={w.id}
+                className="cursor-pointer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  selectWire(w.id);
+                }}
+              >
+                {/* Invisible hit target */}
+                <path d={dPath} fill="none" stroke="transparent" strokeWidth={11} />
+                {/* Shadow */}
+                <path d={dPath} fill="none" stroke="rgba(0,0,0,0.28)" strokeWidth={4.5} strokeLinecap="round" transform="translate(0, 2)" />
+                {/* Wire insulation */}
+                <path
+                  d={dPath}
+                  fill="none"
+                  stroke={w.color}
+                  strokeWidth={isSel ? 4.4 : 3.2}
+                  strokeLinecap="round"
+                />
+                {isSel && (
+                  <path d={dPath} fill="none" stroke="#14b8a6" strokeWidth={6} strokeOpacity={0.35} strokeLinecap="round" />
+                )}
+                {/* Animated current flow indicator (Conventional = amber, Electron = cyan) */}
+                {hasFlow && (
+                  <path
+                    d={dPath}
+                    fill="none"
+                    stroke={currentFlowMode === 'conventional' ? '#fde047' : '#38bdf8'}
+                    strokeWidth={1.8}
+                    strokeDasharray="4 8"
+                    strokeLinecap="round"
+                    className={flowClass}
+                  />
+                )}
+                {/* Soldered/inserted wire tips */}
+                <circle cx={p1.x} cy={p1.y} r={3} fill={w.color} stroke="#0f172a" strokeWidth={0.8} />
+                <circle cx={p2.x} cy={p2.y} r={3} fill={w.color} stroke="#0f172a" strokeWidth={0.8} />
+              </g>
+            );
+          })}
+
+          {/* Pending rubber-band wire preview */}
+          {pendingWireStart && cursorSvg && (() => {
+            const p1 = holeToXY(pendingWireStart);
+            return (
+              <line
+                x1={p1.x}
+                y1={p1.y}
+                x2={cursorSvg.x}
+                y2={cursorSvg.y}
+                stroke={wireColor}
+                strokeWidth={2.5}
+                strokeDasharray="5 3"
+                className="pointer-events-none"
+              />
+            );
+          })()}
+
+          {/* Placed Electronic Components */}
+          {components.map(renderComponentVisual)}
+
+          {/* Optional Node Voltage Overlay */}
+          {showVoltageOverlay &&
+            components.map((comp) => {
+              const def = COMPONENT_LIBRARY[comp.type];
+              if (!def) return null;
+              const pins = getComponentPinHoles(comp, def);
+              const firstHole = Object.values(pins)[0];
+              if (!firstHole) return null;
+              const { x, y } = holeToXY(firstHole);
+              const v = simulation.nodeVoltages[conn.getNodeForHole(firstHole)] ?? 0;
+              return (
+                <g key={`v-${comp.id}`} className="pointer-events-none">
+                  <rect x={x - 18} y={y + 8} width={36} height={13} rx={2} fill="#0f172a" fillOpacity={0.85} />
+                  <text
+                    x={x}
+                    y={y + 17.5}
+                    textAnchor="middle"
+                    fontSize={8}
+                    fill="#2dd4bf"
+                    fontFamily="JetBrains Mono, monospace"
+                  >
+                    {v.toFixed(2)}V
+                  </text>
+                </g>
+              );
+            })}
+
+          {/* Virtual Instrument Probes */}
+          {renderProbe(dmm.redProbe, 'DMM+', '#ef4444')}
+          {renderProbe(dmm.blackProbe, 'DMM−', '#334155')}
+          {scope.enabled && renderProbe(scope.ch1Probe, 'CH1', '#14b8a6')}
+          {scope.enabled && renderProbe(scope.ch2Probe, 'CH2', '#f59e0b')}
+        </svg>
+
+        {/* Bottom-left live hole telemetry badge */}
+        <div className="pointer-events-none absolute bottom-2 left-3 flex items-center gap-3 rounded-sharp border border-bench-border bg-bench-surface/95 px-2.5 py-1 font-mono text-[11px] tabular-nums text-bench-muted">
+          <span>
+            Hole:{' '}
+            <strong className="text-bench-ink">
+              {hoveredHole ? formatHoleLabel(hoveredHole) : '—'}
+            </strong>
+          </span>
+          {hoveredHole && (
+            <>
+              <span className="text-bench-border-strong">|</span>
+              <span>
+                Node:{' '}
+                <strong className="text-bench-accent">
+                  N{conn.getNodeForHole(hoveredHole)}
+                </strong>
+              </span>
+              <span className="text-bench-border-strong">|</span>
+              <span>
+                V:{' '}
+                <strong className="text-bench-ink">
+                  {(simulation.nodeVoltages[conn.getNodeForHole(hoveredHole)] ?? 0).toFixed(3)} V
+                </strong>
+              </span>
+            </>
+          )}
+          <span className="hidden text-bench-border-strong sm:inline">|</span>
+          <span className="hidden sm:inline">
+            Shift+Drag: Pan • Wheel: Zoom • Double-Click: Rotate/Toggle
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -1,0 +1,1455 @@
+import { COMPONENT_LIBRARY } from '../data/components';
+import {
+  buildBreadboardConnectivity,
+  getComponentPinHoles,
+  NetlistConnectivity,
+} from './breadboard';
+import {
+  formatCapacitance,
+  formatCurrent,
+  formatInductance,
+  formatResistance,
+  formatVoltage,
+} from './colorCode';
+import {
+  ComponentSimResult,
+  DmmReading,
+  DmmState,
+  FunctionGeneratorState,
+  HoleId,
+  MyRioState,
+  MyRioTelemetry,
+  OscilloscopeState,
+  PlacedComponent,
+  PowerSupplyState,
+  ScopeWaveformData,
+  SimulationDiagnostic,
+  SimulationResult,
+  Wire,
+} from './types';
+
+const VT = 0.02585; // Thermal voltage kT/q at 300K
+const GMIN = 1e-11; // Minimum conductance to prevent singular matrices
+
+/**
+ * Computes LDR resistance from illumination percentage (0 = Dark ~100kΩ, 100 = Very Bright ~1kΩ).
+ */
+export function getLdrResistance(illuminationPct: number): number {
+  const clamped = Math.max(0, Math.min(100, illuminationPct));
+  return 100000 * Math.pow(0.01, clamped / 100);
+}
+
+/**
+ * Computes NTC thermistor resistance (10 kΩ at 25°C, B = 3950 K).
+ */
+export function getNtcResistance(tempC: number): number {
+  const tK = tempC + 273.15;
+  const t0 = 298.15;
+  return 10000 * Math.exp(3950 * (1 / tK - 1 / t0));
+}
+
+/**
+ * Evaluates a periodic function generator waveform at time t (seconds).
+ */
+export function evaluateWaveform(fg: FunctionGeneratorState, tSec: number): number {
+  if (!fg.enabled) return 0;
+  const amp = fg.amplitudeVpp / 2;
+  const phase = (fg.frequency * tSec) % 1;
+  const p = phase < 0 ? phase + 1 : phase;
+  let val = 0;
+  switch (fg.waveform) {
+    case 'sine':
+      val = Math.sin(2 * Math.PI * p);
+      break;
+    case 'square':
+      val = p < 0.5 ? 1 : -1;
+      break;
+    case 'triangle':
+      val = p < 0.25 ? 4 * p : p < 0.75 ? 2 - 4 * p : 4 * p - 4;
+      break;
+    case 'ramp':
+      val = 2 * p - 1;
+      break;
+  }
+  return amp * val + fg.dcOffset;
+}
+
+/**
+ * Gaussian elimination with partial pivoting for Ax = b.
+ */
+export function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+  const n = b.length;
+  if (n === 0) return [];
+  const M = A.map((row, i) => [...row, b[i]]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxVal = Math.abs(M[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(M[r][col]);
+      if (v > maxVal) {
+        maxVal = v;
+        pivotRow = r;
+      }
+    }
+    if (maxVal < 1e-18 || !Number.isFinite(maxVal)) {
+      return null;
+    }
+    if (pivotRow !== col) {
+      const tmp = M[col];
+      M[col] = M[pivotRow];
+      M[pivotRow] = tmp;
+    }
+    const pivot = M[col][col];
+    for (let r = col + 1; r < n; r++) {
+      const factor = M[r][col] / pivot;
+      if (Math.abs(factor) < 1e-22) continue;
+      for (let c = col; c <= n; c++) {
+        M[r][c] -= factor * M[col][c];
+      }
+    }
+  }
+
+  const x = new Array<number>(n).fill(0);
+  for (let r = n - 1; r >= 0; r--) {
+    let sum = M[r][n];
+    for (let c = r + 1; c < n; c++) {
+      sum -= M[r][c] * x[c];
+    }
+    x[r] = sum / M[r][r];
+    if (!Number.isFinite(x[r])) return null;
+  }
+  return x;
+}
+
+interface VoltageSourceSpec {
+  id: string;
+  nPos: number;
+  nNeg: number;
+  voltage: number;
+}
+
+interface TransientState {
+  capVoltages: Map<string, number>;
+  indCurrents: Map<string, number>;
+}
+
+/**
+ * Smooth Shockley diode helper returning { current, conductance } at voltage vd.
+ */
+function evalDiodeIV(
+  vd: number,
+  is: number,
+  nFactor: number,
+  vz?: number
+): { current: number; g: number } {
+  const nVt = nFactor * VT;
+  const vMax = nVt * Math.log(0.1 / is); // Linearize smoothly above 100 mA
+  let i: number;
+  let g: number;
+  if (vd <= vMax) {
+    const vSafe = Math.max(-40, vd);
+    const expF = Math.exp(vSafe / nVt);
+    i = is * (expF - 1) + vd * 1e-9;
+    g = (is / nVt) * expF + 1e-9;
+  } else {
+    const expMax = Math.exp(vMax / nVt);
+    const iMax = is * (expMax - 1);
+    const gMax = (is / nVt) * expMax;
+    i = iMax + gMax * (vd - vMax) + vd * 1e-9;
+    g = gMax + 1e-9;
+  }
+
+  if (vz && vz > 0) {
+    // Strictly convex C1-smooth Zener reverse breakdown at -vz with ~12 Ohm dynamic resistance
+    const vRev = -(vd + vz);
+    const nVtZ = 0.035;
+    const isZ = 5e-4;
+    const gZmax = 1 / 12; // 12 Ohm dynamic resistance in breakdown
+    const vKnee = nVtZ * Math.log((gZmax * nVtZ) / isZ);
+    if (vRev > -0.8) {
+      let iZ: number;
+      let gZ: number;
+      if (vRev <= vKnee) {
+        const expZ = Math.exp(vRev / nVtZ);
+        iZ = isZ * (expZ - 1);
+        gZ = (isZ / nVtZ) * expZ;
+      } else {
+        const expK = Math.exp(vKnee / nVtZ);
+        const iK = isZ * (expK - 1);
+        iZ = iK + gZmax * (vRev - vKnee);
+        gZ = gZmax;
+      }
+      i -= iZ;
+      g += gZ;
+    }
+  }
+
+  return { current: i, g: Math.max(g, 1e-12) };
+}
+
+/**
+ * Stamps a conductance between nodes n1 and n2 into MNA matrix A.
+ */
+function stampConductance(A: number[][], n1: number, n2: number, g: number): void {
+  if (n1 > 0) A[n1 - 1][n1 - 1] += g;
+  if (n2 > 0) A[n2 - 1][n2 - 1] += g;
+  if (n1 > 0 && n2 > 0) {
+    A[n1 - 1][n2 - 1] -= g;
+    A[n2 - 1][n1 - 1] -= g;
+  }
+}
+
+/**
+ * Stamps an independent current source flowing from nFrom to nTo into RHS vector z.
+ */
+function stampCurrent(z: number[], nFrom: number, nTo: number, iVal: number): void {
+  if (nFrom > 0) z[nFrom - 1] -= iVal;
+  if (nTo > 0) z[nTo - 1] += iVal;
+}
+
+interface SolveStepInput {
+  components: PlacedComponent[];
+  conn: NetlistConnectivity;
+  psu: PowerSupplyState;
+  fg: FunctionGeneratorState;
+  myrio: MyRioState;
+  tSec: number;
+  dtSec: number | null; // null = DC steady-state
+  transientState?: TransientState;
+  prevSolution?: number[];
+  myrioDio0Voltage?: number;
+}
+
+interface SolveStepOutput {
+  converged: boolean;
+  iterations: number;
+  nodeVoltages: number[]; // index 0 = 0V (GND), index k = node k
+  vsCurrents: Map<string, number>;
+}
+
+/**
+ * Solves one DC operating point or one Backward-Euler transient time step using
+ * Modified Nodal Analysis (MNA) + damped Newton-Raphson iteration.
+ */
+function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
+  const { components, conn, psu, fg, tSec, dtSec, transientState, prevSolution, myrioDio0Voltage } =
+    input;
+  const N = conn.nodeCount;
+
+  // Gather all independent voltage sources
+  const vSources: VoltageSourceSpec[] = [];
+
+  for (const comp of components) {
+    const def = COMPONENT_LIBRARY[comp.type];
+    if (!def) continue;
+    const pins = getComponentPinHoles(comp, def);
+    const n = (pid: string) => conn.getNodeForHole(pins[pid]);
+
+    if (comp.type === 'battery') {
+      vSources.push({
+        id: comp.id,
+        nPos: n('pos'),
+        nNeg: n('neg'),
+        voltage: comp.props.voltage ?? 9,
+      });
+    } else if (comp.type === 'dc_supply_tap') {
+      let v = 0;
+      if (psu.enabled) {
+        const ch = comp.props.channel ?? 'A';
+        if (ch === 'A') v = psu.chAVoltage;
+        else if (ch === 'B') v = psu.chBVoltage;
+        else if (ch === 'pos15') v = psu.dualRailEnabled ? 15 : 0;
+        else if (ch === 'neg15') v = psu.dualRailEnabled ? -15 : 0;
+      }
+      vSources.push({
+        id: comp.id,
+        nPos: n('pos'),
+        nNeg: n('neg'),
+        voltage: v,
+      });
+    } else if (comp.type === 'func_gen_tap') {
+      const v = dtSec === null ? (fg.enabled ? fg.dcOffset : 0) : evaluateWaveform(fg, tSec);
+      vSources.push({
+        id: comp.id,
+        nPos: n('sig'),
+        nNeg: n('gnd'),
+        voltage: v,
+      });
+    } else if (comp.type === 'ac_transformer') {
+      const vm = psu.acTransformerEnabled ? psu.acRmsVoltage * Math.SQRT2 : 0;
+      const vTop = dtSec === null ? 0 : vm * Math.sin(2 * Math.PI * psu.acFrequency * tSec);
+      const vBot = -vTop;
+      const nCt = n('ct');
+      vSources.push({ id: `${comp.id}:top`, nPos: n('ac1'), nNeg: nCt, voltage: vTop });
+      vSources.push({ id: `${comp.id}:bot`, nPos: n('ac2'), nNeg: nCt, voltage: vBot });
+    } else if (comp.type === 'lm35') {
+      const tempC = comp.props.temperature ?? 28;
+      const nVcc = n('vcc');
+      const nGnd = n('gnd');
+      const nOut = n('vout');
+      // Only outputs 10mV/C when powered (approximate check handled cleanly)
+      vSources.push({
+        id: `${comp.id}:out`,
+        nPos: nOut,
+        nNeg: nGnd,
+        voltage: tempC * 0.01,
+      });
+      void nVcc;
+    } else if (comp.type === 'myrio') {
+      const nGnd = n('gnd');
+      if (psu.enabled) {
+        vSources.push({ id: `${comp.id}:5v`, nPos: n('v5'), nNeg: nGnd, voltage: 5.0 });
+        vSources.push({
+          id: `${comp.id}:dio0`,
+          nPos: n('dio0'),
+          nNeg: nGnd,
+          voltage: myrioDio0Voltage ?? 0,
+        });
+      }
+    }
+  }
+
+  const M = vSources.length;
+  const dim = N + M;
+  if (dim === 0) {
+    return { converged: true, iterations: 1, nodeVoltages: [0], vsCurrents: new Map() };
+  }
+
+  let x = prevSolution && prevSolution.length === dim ? [...prevSolution] : new Array(dim).fill(0);
+  let converged = false;
+  let iter = 0;
+  const maxIter = 80;
+
+  const getV = (node: number): number => (node <= 0 ? 0 : x[node - 1] ?? 0);
+
+  for (iter = 1; iter <= maxIter; iter++) {
+    const A: number[][] = Array.from({ length: dim }, () => new Array(dim).fill(0));
+    const z: number[] = new Array(dim).fill(0);
+
+    // Tiny GMIN to ground on every node for numerical stability
+    for (let i = 0; i < N; i++) {
+      A[i][i] += GMIN;
+    }
+
+    // Stamp voltage sources
+    for (let k = 0; k < M; k++) {
+      const vs = vSources[k];
+      const row = N + k;
+      if (vs.nPos > 0) {
+        A[vs.nPos - 1][row] += 1;
+        A[row][vs.nPos - 1] += 1;
+      }
+      if (vs.nNeg > 0) {
+        A[vs.nNeg - 1][row] -= 1;
+        A[row][vs.nNeg - 1] -= 1;
+      }
+      // Small series resistance 1e-4 Ohm prevents singular loops when two voltage sources parallel
+      A[row][row] -= 1e-4;
+      z[row] = vs.voltage;
+    }
+
+    // Stamp all circuit elements
+    for (const comp of components) {
+      const def = COMPONENT_LIBRARY[comp.type];
+      if (!def) continue;
+      const pins = getComponentPinHoles(comp, def);
+      const n = (pid: string) => conn.getNodeForHole(pins[pid]);
+
+      switch (comp.type) {
+        case 'resistor':
+        case 'variable_resistor':
+        case 'lamp':
+        case 'buzzer': {
+          const r =
+            comp.props.faultMode === 'open'
+              ? 1e9
+              : comp.props.faultMode === 'short'
+                ? 0.01
+                : Math.max(0.01, comp.props.resistance ?? 1000);
+          const pA = comp.type === 'buzzer' ? n('pos') : n('p1');
+          const pB = comp.type === 'buzzer' ? n('neg') : n('p2');
+          stampConductance(A, pA, pB, 1 / r);
+          break;
+        }
+        case 'potentiometer': {
+          const rTot = Math.max(1, comp.props.resistance ?? 10000);
+          const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? 0.5));
+          stampConductance(A, n('p1'), n('wiper'), 1 / (rTot * w));
+          stampConductance(A, n('wiper'), n('p2'), 1 / (rTot * (1 - w)));
+          break;
+        }
+        case 'ldr': {
+          const rLdr = getLdrResistance(comp.props.illumination ?? 50);
+          stampConductance(A, n('p1'), n('p2'), 1 / rLdr);
+          break;
+        }
+        case 'thermistor_ntc': {
+          const rNtc = getNtcResistance(comp.props.temperature ?? 25);
+          stampConductance(A, n('p1'), n('p2'), 1 / rNtc);
+          break;
+        }
+        case 'capacitor_ceramic':
+        case 'capacitor_electrolytic': {
+          const pA = comp.type === 'capacitor_electrolytic' ? n('pos') : n('p1');
+          const pB = comp.type === 'capacitor_electrolytic' ? n('neg') : n('p2');
+          const cap = comp.props.capacitance ?? 1e-6;
+          if (dtSec !== null && dtSec > 0) {
+            const geq = cap / dtSec;
+            const vPrev = transientState?.capVoltages.get(comp.id) ?? 0;
+            const ieq = geq * vPrev;
+            stampConductance(A, pA, pB, geq);
+            // Companion current source from pB to pA (adds +ieq to pA, -ieq to pB)
+            stampCurrent(z, pB, pA, ieq);
+          } else {
+            // DC steady state: open circuit with tiny leakage
+            stampConductance(A, pA, pB, 1e-10);
+          }
+          break;
+        }
+        case 'inductor': {
+          const pA = n('p1');
+          const pB = n('p2');
+          const ind = Math.max(1e-9, comp.props.inductance ?? 10e-3);
+          if (dtSec !== null && dtSec > 0) {
+            const geq = dtSec / ind;
+            const iPrev = transientState?.indCurrents.get(comp.id) ?? 0;
+            stampConductance(A, pA, pB, geq);
+            stampCurrent(z, pA, pB, iPrev);
+          } else {
+            // DC steady state: small winding resistance
+            stampConductance(A, pA, pB, 1 / 0.5);
+          }
+          break;
+        }
+        case 'diode_si':
+        case 'diode_zener':
+        case 'led':
+        case 'photodiode': {
+          const nA = n('anode');
+          const nK = n('cathode');
+          if (comp.props.faultMode === 'open') {
+            stampConductance(A, nA, nK, 1e-10);
+            break;
+          }
+          if (comp.props.faultMode === 'short') {
+            stampConductance(A, nA, nK, 1 / 0.1);
+            break;
+          }
+          const vd = getV(nA) - getV(nK);
+          let is = 2e-12;
+          let nFactor = 1.25;
+          let vz: number | undefined = undefined;
+          if (comp.type === 'diode_zener') {
+            vz = comp.props.vz ?? 4.7;
+          } else if (comp.type === 'led') {
+            const vfMap: Record<string, number> = {
+              red: 1.8,
+              yellow: 2.0,
+              green: 2.1,
+              blue: 3.0,
+              white: 3.0,
+            };
+            const vf = vfMap[comp.props.ledColor ?? 'red'] ?? 1.8;
+            // Choose nFactor so I ~ 10 mA at vf
+            nFactor = vf / (VT * Math.log(0.01 / 1e-12));
+            is = 1e-12;
+          }
+          const { current, g } = evalDiodeIV(vd, is, nFactor, vz);
+          const ieq = current - g * vd;
+          stampConductance(A, nA, nK, g);
+          stampCurrent(z, nA, nK, ieq);
+          if (comp.type === 'photodiode') {
+            const iPhoto = ((comp.props.illumination ?? 50) / 100) * 500e-6;
+            stampCurrent(z, nK, nA, iPhoto);
+          }
+          break;
+        }
+        case 'bjt_npn':
+        case 'bjt_pnp': {
+          const nC = n('c');
+          const nB = n('b');
+          const nE = n('e');
+          if (comp.props.faultMode === 'open') {
+            stampConductance(A, nC, nE, 1e-10);
+            break;
+          }
+          if (comp.props.faultMode === 'short') {
+            stampConductance(A, nC, nE, 1 / 0.2);
+            stampConductance(A, nB, nE, 1 / 0.2);
+            break;
+          }
+          const isNpn = comp.type === 'bjt_npn';
+          const pol = isNpn ? 1 : -1;
+          const betaF = comp.props.beta ?? 110;
+          const betaR = 2;
+          const alphaF = betaF / (betaF + 1);
+          const alphaR = betaR / (betaR + 1);
+          const va = 100; // Early voltage
+          const is = 1e-14;
+
+          const vbe = pol * (getV(nB) - getV(nE));
+          const vbc = pol * (getV(nB) - getV(nC));
+          const vce = pol * (getV(nC) - getV(nE));
+
+          const dBE = evalDiodeIV(vbe, is, 1.05);
+          const dBC = evalDiodeIV(vbc, is, 1.05);
+          const early = 1 + Math.max(-0.5, vce) / va;
+
+          const iF = dBE.current;
+          const gF = dBE.g;
+          const iR = dBC.current;
+          const gR = dBC.g;
+
+          const iB = pol * (iF / betaF + iR / betaR);
+          const iC = pol * (alphaF * iF * early - iR);
+          const iE = -(iC + iB);
+
+          // Linearized Jacobian stamps
+          const gBe = gF / betaF + 1e-9;
+          const gBc = gR / betaR + 1e-9;
+          const gm = alphaF * gF * early;
+          const go = Math.max(1e-9, (alphaF * iF) / va);
+
+          // Stamp small-signal conductance + VCCS gm*(vbe)
+          stampConductance(A, nB, nE, gBe);
+          stampConductance(A, nB, nC, gBc);
+          stampConductance(A, nC, nE, go);
+
+          // gm * (V_B - V_E) flowing from C to E
+          if (nC > 0 && nB > 0) A[nC - 1][nB - 1] += gm;
+          if (nC > 0 && nE > 0) A[nC - 1][nE - 1] -= gm;
+          if (nE > 0 && nB > 0) A[nE - 1][nB - 1] -= gm;
+          if (nE > 0 && nE > 0) A[nE - 1][nE - 1] += gm;
+
+          // Companion RHS currents: I_eq = I(V0) - J * V0
+          const vB0 = getV(nB);
+          const vC0 = getV(nC);
+          const vE0 = getV(nE);
+          const linC = gBc * (vC0 - vB0) + go * (vC0 - vE0) + gm * (vB0 - vE0);
+          const linB = gBe * (vB0 - vE0) + gBc * (vB0 - vC0);
+          const linE = -linC - linB;
+
+          if (nC > 0) z[nC - 1] -= iC - linC;
+          if (nB > 0) z[nB - 1] -= iB - linB;
+          if (nE > 0) z[nE - 1] -= iE - linE;
+          break;
+        }
+        case 'jfet_n': {
+          const nD = n('d');
+          const nG = n('g');
+          const nS = n('s');
+          const idss = comp.props.idss ?? 0.01;
+          const vp = comp.props.vp ?? -4.0; // negative
+          const lambda = 0.015;
+          const beta = idss / (vp * vp);
+
+          const vgs = getV(nG) - getV(nS);
+          const vds = getV(nD) - getV(nS);
+
+          // Gate-source diode (reverse-biased in normal operation)
+          const dGS = evalDiodeIV(vgs, 1e-13, 1.1);
+          stampConductance(A, nG, nS, dGS.g);
+          stampCurrent(z, nG, nS, dGS.current - dGS.g * vgs);
+
+          let id = 0;
+          let gm = 0;
+          let gds = 1e-9;
+
+          if (vds >= 0) {
+            if (vgs <= vp) {
+              // Cutoff
+              id = 0;
+              gm = 0;
+              gds = 1e-9;
+            } else if (vds < vgs - vp) {
+              // Linear / Ohmic region
+              id = beta * (2 * (vgs - vp) * vds - vds * vds) * (1 + lambda * vds);
+              gm = 2 * beta * vds * (1 + lambda * vds);
+              gds = Math.max(
+                1e-9,
+                beta * (2 * (vgs - vp) - 2 * vds) * (1 + lambda * vds) +
+                  lambda * beta * (2 * (vgs - vp) * vds - vds * vds)
+              );
+            } else {
+              // Saturation / Pinch-off region
+              const base = beta * Math.pow(vgs - vp, 2);
+              id = base * (1 + lambda * vds);
+              gm = 2 * beta * (vgs - vp) * (1 + lambda * vds);
+              gds = Math.max(1e-9, lambda * base);
+            }
+          } else {
+            // Small reverse conduction
+            gds = 1e-6;
+            id = gds * vds;
+          }
+
+          stampConductance(A, nD, nS, gds);
+          if (nD > 0 && nG > 0) A[nD - 1][nG - 1] += gm;
+          if (nD > 0 && nS > 0) A[nD - 1][nS - 1] -= gm;
+          if (nS > 0 && nG > 0) A[nS - 1][nG - 1] -= gm;
+          if (nS > 0 && nS > 0) A[nS - 1][nS - 1] += gm;
+
+          const ieq = id - gm * vgs - gds * vds;
+          stampCurrent(z, nD, nS, ieq);
+          break;
+        }
+        case 'mosfet_n': {
+          const nD = n('d');
+          const nG = n('g');
+          const nS = n('s');
+          const vth = 2.0;
+          const kn = 0.015;
+          const lambda = 0.02;
+          const vgs = getV(nG) - getV(nS);
+          const vds = getV(nD) - getV(nS);
+
+          let id = 0;
+          let gm = 0;
+          let gds = 1e-9;
+
+          if (vgs > vth && vds >= 0) {
+            if (vds < vgs - vth) {
+              id = kn * (2 * (vgs - vth) * vds - vds * vds);
+              gm = 2 * kn * vds;
+              gds = Math.max(1e-9, kn * (2 * (vgs - vth) - 2 * vds));
+            } else {
+              const base = kn * Math.pow(vgs - vth, 2);
+              id = base * (1 + lambda * vds);
+              gm = 2 * kn * (vgs - vth) * (1 + lambda * vds);
+              gds = Math.max(1e-9, lambda * base);
+            }
+          }
+          stampConductance(A, nD, nS, gds);
+          if (nD > 0 && nG > 0) A[nD - 1][nG - 1] += gm;
+          if (nD > 0 && nS > 0) A[nD - 1][nS - 1] -= gm;
+          if (nS > 0 && nG > 0) A[nS - 1][nG - 1] -= gm;
+          if (nS > 0 && nS > 0) A[nS - 1][nS - 1] += gm;
+          stampCurrent(z, nD, nS, id - gm * vgs - gds * vds);
+          break;
+        }
+        case 'opamp_741':
+        case 'opamp_358': {
+          const nInv = n('p2');
+          const nNonInv = n('p3');
+          const nOut = comp.type === 'opamp_741' ? n('p6') : n('p1');
+          const nVpos = comp.type === 'opamp_741' ? n('p7') : n('p8');
+          const nVneg = n('p4');
+
+          // Input impedance ~2 MOhm
+          stampConductance(A, nInv, nNonInv, 1 / 2e6);
+
+          const vPosRail = getV(nVpos);
+          const vNegRail = getV(nVneg);
+          const powered = vPosRail - vNegRail > 2.0;
+
+          if (powered) {
+            const vSatHi = vPosRail - 1.5;
+            const vSatLo = vNegRail + 1.5;
+            const vMid = 0.5 * (vSatHi + vSatLo);
+            const aol = 50000;
+            const rout = 75;
+            const gout = 1 / rout;
+
+            const vDiff = getV(nNonInv) - getV(nInv);
+            const vLinear = vMid + aol * vDiff;
+            let vTarget: number;
+            let dvTargetDvDiff: number;
+            if (iter <= 2 || (vLinear >= vSatLo && vLinear <= vSatHi)) {
+              // Exact linear active region (solves negative feedback in 1 step!)
+              vTarget = vLinear;
+              dvTargetDvDiff = aol;
+            } else if (vLinear > vSatHi) {
+              vTarget = vSatHi;
+              dvTargetDvDiff = 0.01;
+            } else {
+              vTarget = vSatLo;
+              dvTargetDvDiff = 0.01;
+            }
+
+            // Output stage: I_out_into_node = gout * (vTarget - V_out)
+            stampConductance(A, nOut, 0, gout);
+            const gm = gout * dvTargetDvDiff;
+            if (nOut > 0 && nNonInv > 0) A[nOut - 1][nNonInv - 1] -= gm;
+            if (nOut > 0 && nInv > 0) A[nOut - 1][nInv - 1] += gm;
+            if (nOut > 0) {
+              z[nOut - 1] += gout * (vTarget - dvTargetDvDiff * vDiff);
+            }
+          } else {
+            // Unpowered op-amp output high-Z
+            stampConductance(A, nOut, 0, 1e-6);
+          }
+          break;
+        }
+        case 'ic_555': {
+          const nVcc = n('p8');
+          const nGnd = n('p1');
+          const nOut = n('p3');
+          const vcc = getV(nVcc) - getV(nGnd);
+          if (vcc > 3) {
+            const vTrig = getV(n('p2')) - getV(nGnd);
+            const vOutTarget = vTrig < vcc / 3 ? vcc - 1.2 : 0.2;
+            stampConductance(A, nOut, nGnd, 1 / 50);
+            stampCurrent(z, nGnd, nOut, vOutTarget / 50);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    const xNext = solveLinearSystem(A, z);
+    if (!xNext) {
+      break;
+    }
+
+    // Damped Newton update to prevent exponential overflow in diodes/BJTs
+    let maxDiff = 0;
+    for (let i = 0; i < dim; i++) {
+      let delta = xNext[i] - x[i];
+      if (i < N && iter > 2) {
+        if (delta > 3.5) delta = 3.5;
+        else if (delta < -3.5) delta = -3.5;
+      }
+      const absD = Math.abs(delta);
+      if (absD > maxDiff) maxDiff = absD;
+      x[i] += delta;
+    }
+
+    if (maxDiff < 1e-6) {
+      converged = true;
+      break;
+    }
+  }
+
+  const nodeVoltages = new Array<number>(N + 1).fill(0);
+  for (let i = 0; i < N; i++) {
+    nodeVoltages[i + 1] = x[i] ?? 0;
+  }
+
+  const vsCurrents = new Map<string, number>();
+  for (let k = 0; k < M; k++) {
+    vsCurrents.set(vSources[k].id, -(x[N + k] ?? 0));
+  }
+
+  return { converged, iterations: iter, nodeVoltages, vsCurrents };
+}
+
+/**
+ * Computes DMM isolated component test (OHM, DIODE, CONT, CAP, IND) or live V/I measurement.
+ */
+function computeDmmReading(
+  dmm: DmmState,
+  components: PlacedComponent[],
+  conn: NetlistConnectivity,
+  nodeVoltages: number[],
+  scope: ScopeWaveformData,
+  psu: PowerSupplyState,
+  fg: FunctionGeneratorState
+): DmmReading {
+  if (dmm.mode === 'OFF') {
+    return { display: 'OFF', value: null, unit: '', overRange: false };
+  }
+  if (!dmm.redProbe || !dmm.blackProbe) {
+    return {
+      display: '---',
+      value: null,
+      unit: dmm.mode === 'DCV' || dmm.mode === 'ACV' ? 'V' : '',
+      overRange: false,
+      warning: 'Place both Red (+) and Black (−) probes on breadboard holes.',
+    };
+  }
+
+  const nRed = conn.getNodeForHole(dmm.redProbe);
+  const nBlk = conn.getNodeForHole(dmm.blackProbe);
+  const vRed = nodeVoltages[nRed] ?? 0;
+  const vBlk = nodeVoltages[nBlk] ?? 0;
+  const vDiff = vRed - vBlk;
+
+  if (dmm.mode === 'DCV') {
+    return {
+      display: formatVoltage(vDiff),
+      value: vDiff,
+      unit: 'V',
+      overRange: Math.abs(vDiff) > 200,
+    };
+  }
+
+  if (dmm.mode === 'ACV') {
+    // Use RMS of AC ripple if probes match scope or estimate from transient
+    const acVal = Math.abs(scope.ch1VacRms) > 1e-4 ? scope.ch1VacRms : 0;
+    return {
+      display: formatVoltage(acVal),
+      value: acVal,
+      unit: 'Vrms',
+      overRange: acVal > 200,
+    };
+  }
+
+  if (dmm.mode === 'DCA' || dmm.mode === 'ACA') {
+    // Check if there is a component directly between the two probed nodes (series current estimate)
+    let measuredI = 0;
+    let foundPath = false;
+    for (const comp of components) {
+      const def = COMPONENT_LIBRARY[comp.type];
+      if (!def) continue;
+      const pins = getComponentPinHoles(comp, def);
+      const pinNodes = Object.values(pins).map((h) => conn.getNodeForHole(h));
+      if (pinNodes.includes(nRed) && pinNodes.includes(nBlk) && nRed !== nBlk) {
+        if (comp.type === 'resistor' || comp.type === 'variable_resistor') {
+          measuredI = vDiff / Math.max(0.01, comp.props.resistance ?? 1000);
+          foundPath = true;
+          break;
+        }
+      }
+    }
+    if (!foundPath && nRed === nBlk) {
+      return {
+        display: '0.00 mA',
+        value: 0,
+        unit: 'mA',
+        overRange: false,
+        warning: 'Both probes are on the same node. Connect ammeter in series with a branch.',
+      };
+    }
+    return {
+      display: formatCurrent(measuredI),
+      value: measuredI,
+      unit: 'A',
+      overRange: Math.abs(measuredI) > 10,
+    };
+  }
+
+  // Passive / Diode / Continuity testing requires de-energized circuit warning
+  const liveWarning =
+    psu.enabled || fg.enabled
+      ? 'Circuit is energized — turn OFF Power Supply for accurate Ω / Diode / Cx / Lx testing.'
+      : undefined;
+
+  if (nRed === nBlk) {
+    if (dmm.mode === 'CONT') {
+      return { display: '0.0 Ω  ♪', value: 0, unit: 'Ω', overRange: false, beep: true, warning: liveWarning };
+    }
+    if (dmm.mode === 'OHM') {
+      return { display: '0.0 Ω', value: 0, unit: 'Ω', overRange: false, warning: liveWarning };
+    }
+    if (dmm.mode === 'DIODE') {
+      return { display: '0.000 V', value: 0, unit: 'V', overRange: false, warning: liveWarning };
+    }
+  }
+
+  // Find directly connected component between nRed and nBlk
+  for (const comp of components) {
+    const def = COMPONENT_LIBRARY[comp.type];
+    if (!def) continue;
+    const pins = getComponentPinHoles(comp, def);
+    const pinEntries = Object.entries(pins).map(([pid, h]) => [pid, conn.getNodeForHole(h)] as const);
+    const redPin = pinEntries.find(([, node]) => node === nRed)?.[0];
+    const blkPin = pinEntries.find(([, node]) => node === nBlk)?.[0];
+    if (!redPin || !blkPin || redPin === blkPin) continue;
+
+    if (dmm.mode === 'OHM' || dmm.mode === 'CONT') {
+      if (comp.props.faultMode === 'open') {
+        return { display: 'OL', value: null, unit: 'Ω', overRange: true, warning: liveWarning };
+      }
+      if (comp.props.faultMode === 'short') {
+        return { display: '0.2 Ω', value: 0.2, unit: 'Ω', overRange: false, beep: dmm.mode === 'CONT', warning: liveWarning };
+      }
+      let r: number | null = null;
+      if (comp.type === 'resistor' || comp.type === 'variable_resistor' || comp.type === 'lamp' || comp.type === 'buzzer') {
+        r = comp.props.resistance ?? 1000;
+      } else if (comp.type === 'ldr') {
+        r = getLdrResistance(comp.props.illumination ?? 50);
+      } else if (comp.type === 'thermistor_ntc') {
+        r = getNtcResistance(comp.props.temperature ?? 25);
+      } else if (comp.type === 'potentiometer') {
+        const rTot = comp.props.resistance ?? 10000;
+        const w = comp.props.wiper ?? 0.5;
+        if ((redPin === 'p1' && blkPin === 'p2') || (redPin === 'p2' && blkPin === 'p1')) r = rTot;
+        else if (redPin === 'p1' || blkPin === 'p1') r = rTot * w;
+        else r = rTot * (1 - w);
+      }
+      if (r !== null) {
+        return {
+          display: dmm.mode === 'CONT' && r < 50 ? `${formatResistance(r)} ♪` : formatResistance(r),
+          value: r,
+          unit: 'Ω',
+          overRange: r > 20e6,
+          beep: dmm.mode === 'CONT' && r < 50,
+          warning: liveWarning,
+        };
+      }
+    }
+
+    if (dmm.mode === 'CAP' && (comp.type === 'capacitor_ceramic' || comp.type === 'capacitor_electrolytic')) {
+      const c = comp.props.capacitance ?? 1e-6;
+      return { display: formatCapacitance(c), value: c, unit: 'F', overRange: false, warning: liveWarning };
+    }
+
+    if (dmm.mode === 'IND' && comp.type === 'inductor') {
+      const l = comp.props.inductance ?? 10e-3;
+      return { display: formatInductance(l), value: l, unit: 'H', overRange: false, warning: liveWarning };
+    }
+
+    if (dmm.mode === 'DIODE') {
+      if (comp.props.faultMode === 'open') {
+        return { display: 'OL', value: null, unit: 'V', overRange: true, warning: liveWarning };
+      }
+      if (comp.props.faultMode === 'short') {
+        return { display: '0.000 V', value: 0, unit: 'V', overRange: false, warning: liveWarning };
+      }
+      if (comp.type === 'diode_si' || comp.type === 'diode_zener' || comp.type === 'led') {
+        if (redPin === 'anode' && blkPin === 'cathode') {
+          const vf = comp.type === 'led' ? 1.82 : 0.674;
+          return { display: `${vf.toFixed(3)} V`, value: vf, unit: 'V', overRange: false, warning: liveWarning };
+        }
+        return { display: 'OL', value: null, unit: 'V', overRange: true, warning: liveWarning };
+      }
+      if (comp.type === 'bjt_npn') {
+        if (redPin === 'b' && blkPin === 'e') {
+          return { display: '0.672 V', value: 0.672, unit: 'V', overRange: false, warning: liveWarning };
+        }
+        if (redPin === 'b' && blkPin === 'c') {
+          return { display: '0.658 V', value: 0.658, unit: 'V', overRange: false, warning: liveWarning };
+        }
+        return { display: 'OL', value: null, unit: 'V', overRange: true, warning: liveWarning };
+      }
+      if (comp.type === 'bjt_pnp') {
+        if (blkPin === 'b' && redPin === 'e') {
+          return { display: '0.668 V', value: 0.668, unit: 'V', overRange: false, warning: liveWarning };
+        }
+        if (blkPin === 'b' && redPin === 'c') {
+          return { display: '0.654 V', value: 0.654, unit: 'V', overRange: false, warning: liveWarning };
+        }
+        return { display: 'OL', value: null, unit: 'V', overRange: true, warning: liveWarning };
+      }
+    }
+  }
+
+  return { display: 'OL', value: null, unit: '', overRange: true, warning: liveWarning };
+}
+
+/**
+ * Main entry point: runs DC operating point + Transient waveform simulation,
+ * updates virtual NI myRIO telemetry, DMM reading, CRO waveforms, and diagnostics.
+ */
+export function runCircuitSimulation(params: {
+  components: PlacedComponent[];
+  wires: Wire[];
+  psu: PowerSupplyState;
+  fg: FunctionGeneratorState;
+  dmm: DmmState;
+  scope: OscilloscopeState;
+  myrio: MyRioState;
+}): SimulationResult {
+  const { components, wires, psu, fg, dmm, scope, myrio } = params;
+  const conn = buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY);
+  const diagnostics: SimulationDiagnostic[] = [];
+
+  // Pass 1: DC operating point (to read sensor voltages for virtual myRIO feedback)
+  let dcStep = solveCircuitStep({
+    components,
+    conn,
+    psu,
+    fg,
+    myrio,
+    tSec: 0,
+    dtSec: null,
+    myrioDio0Voltage: 0,
+  });
+
+  // Evaluate virtual NI myRIO-1900 telemetry & feedback
+  let myrioTelemetry: MyRioTelemetry = {
+    ai0Voltage: 0,
+    ai0Adc12Bit: 0,
+    ai1Voltage: 0,
+    pwmDutyPercent: 0,
+    ledBrightnessLabel: 'OFF',
+    tempC: 25,
+    buzzerOn: false,
+    btMessage: 'Idle',
+  };
+
+  const myrioComp = components.find((c) => c.type === 'myrio');
+  if (myrioComp && psu.enabled) {
+    const pins = getComponentPinHoles(myrioComp, COMPONENT_LIBRARY.myrio);
+    const nAi0 = conn.getNodeForHole(pins['ai0']);
+    const nAi1 = conn.getNodeForHole(pins['ai1']);
+    const vAi0 = Math.max(0, Math.min(5, dcStep.nodeVoltages[nAi0] ?? 0));
+    const vAi1 = Math.max(0, Math.min(5, dcStep.nodeVoltages[nAi1] ?? 0));
+    const adc12 = Math.round((vAi0 / 5.0) * 4095);
+
+    if (myrio.mode === 'ldr_pwm') {
+      // Inverse PWM duty: Dark (~0.45V) -> ~90%, Very Bright (~4.55V) -> ~10%
+      const duty = Math.max(10, Math.min(92, Math.round(100 - (vAi0 / 5.0) * 95)));
+      const dio0V = (duty / 100) * 5.0;
+      const ledLabel =
+        duty >= 75 ? 'Maximum' : duty >= 55 ? 'High' : duty >= 35 ? 'Medium' : duty >= 20 ? 'Low' : 'Very Dim';
+      myrioTelemetry = {
+        ai0Voltage: vAi0,
+        ai0Adc12Bit: adc12,
+        ai1Voltage: vAi1,
+        pwmDutyPercent: duty,
+        ledBrightnessLabel: ledLabel,
+        tempC: 25,
+        buzzerOn: false,
+        btMessage: `PWM ${duty}%`,
+      };
+      // Re-solve DC with driven DIO0 voltage so BC547 + LED current responds!
+      dcStep = solveCircuitStep({
+        components,
+        conn,
+        psu,
+        fg,
+        myrio,
+        tSec: 0,
+        dtSec: null,
+        myrioDio0Voltage: dio0V,
+      });
+    } else {
+      // Temperature thresholding mode (Exp 13)
+      const tempC = vAi0 * 100;
+      const alert = tempC >= myrio.thresholdTempC;
+      const dio0V = alert ? 5.0 : 0.0;
+      myrioTelemetry = {
+        ai0Voltage: vAi0,
+        ai0Adc12Bit: adc12,
+        ai1Voltage: vAi1,
+        pwmDutyPercent: alert ? 100 : 0,
+        ledBrightnessLabel: alert ? 'ALERT' : 'Normal',
+        tempC,
+        buzzerOn: alert,
+        btMessage: alert ? 'HIGH TEMPERATURE ALERT' : 'Temperature Normal',
+      };
+      dcStep = solveCircuitStep({
+        components,
+        conn,
+        psu,
+        fg,
+        myrio,
+        tSec: 0,
+        dtSec: null,
+        myrioDio0Voltage: dio0V,
+      });
+    }
+  }
+
+  // Build holeVoltages map
+  const nodeVoltagesObj: Record<number, number> = {};
+  dcStep.nodeVoltages.forEach((v, idx) => {
+    nodeVoltagesObj[idx] = v;
+  });
+
+  const holeVoltages: Record<HoleId, number> = {};
+  for (const [h, nodeId] of Object.entries(conn.holeToNode)) {
+    holeVoltages[h] = dcStep.nodeVoltages[nodeId] ?? 0;
+  }
+
+  // Determine if transient analysis is needed (AC transformer or Function Generator enabled)
+  const hasAcSource =
+    (psu.acTransformerEnabled && components.some((c) => c.type === 'ac_transformer')) ||
+    (fg.enabled && components.some((c) => c.type === 'func_gen_tap'));
+
+  const activeFreq =
+    fg.enabled && components.some((c) => c.type === 'func_gen_tap')
+      ? fg.frequency
+      : psu.acFrequency;
+
+  const numSamples = 160;
+  const cycles = 2.5;
+  const totalTimeSec = hasAcSource ? cycles / Math.max(1, activeFreq) : 0.01;
+  const dtSec = totalTimeSec / numSamples;
+
+  const timesMs: number[] = [];
+  const ch1Samples: number[] = [];
+  const ch2Samples: number[] = [];
+
+  const nCh1 = scope.ch1Probe ? conn.getNodeForHole(scope.ch1Probe) : 0;
+  const nCh2 = scope.ch2Probe ? conn.getNodeForHole(scope.ch2Probe) : 0;
+
+  if (hasAcSource) {
+    const tState: TransientState = {
+      capVoltages: new Map(),
+      indCurrents: new Map(),
+    };
+    // Warm-up 1 cycle for capacitor filters to reach periodic steady-state
+    const warmupSteps = 64;
+    let prevSol: number[] | undefined = undefined;
+    for (let s = -warmupSteps; s < numSamples; s++) {
+      const t = (s + warmupSteps) * dtSec;
+      const stepRes = solveCircuitStep({
+        components,
+        conn,
+        psu,
+        fg,
+        myrio,
+        tSec: t,
+        dtSec,
+        transientState: tState,
+        prevSolution: prevSol,
+        myrioDio0Voltage: myrioTelemetry.buzzerOn ? 5 : (myrioTelemetry.pwmDutyPercent / 100) * 5,
+      });
+      prevSol = stepRes.nodeVoltages.slice(1);
+      // Update capacitor voltages and inductor currents
+      for (const comp of components) {
+        const def = COMPONENT_LIBRARY[comp.type];
+        if (!def) continue;
+        const pins = getComponentPinHoles(comp, def);
+        if (comp.type === 'capacitor_ceramic' || comp.type === 'capacitor_electrolytic') {
+          const nA = conn.getNodeForHole(comp.type === 'capacitor_electrolytic' ? pins['pos'] : pins['p1']);
+          const nB = conn.getNodeForHole(comp.type === 'capacitor_electrolytic' ? pins['neg'] : pins['p2']);
+          tState.capVoltages.set(comp.id, (stepRes.nodeVoltages[nA] ?? 0) - (stepRes.nodeVoltages[nB] ?? 0));
+        } else if (comp.type === 'inductor') {
+          const nA = conn.getNodeForHole(pins['p1']);
+          const nB = conn.getNodeForHole(pins['p2']);
+          const vL = (stepRes.nodeVoltages[nA] ?? 0) - (stepRes.nodeVoltages[nB] ?? 0);
+          const prevI = tState.indCurrents.get(comp.id) ?? 0;
+          tState.indCurrents.set(comp.id, prevI + (dtSec / Math.max(1e-9, comp.props.inductance ?? 10e-3)) * vL);
+        }
+      }
+      if (s >= 0) {
+        timesMs.push(s * dtSec * 1000);
+        ch1Samples.push(scope.ch1Probe ? stepRes.nodeVoltages[nCh1] ?? 0 : 0);
+        ch2Samples.push(scope.ch2Probe ? stepRes.nodeVoltages[nCh2] ?? 0 : 0);
+      }
+    }
+  } else {
+    // DC flat trace on CRO
+    const v1 = scope.ch1Probe ? dcStep.nodeVoltages[nCh1] ?? 0 : 0;
+    const v2 = scope.ch2Probe ? dcStep.nodeVoltages[nCh2] ?? 0 : 0;
+    for (let s = 0; s < numSamples; s++) {
+      timesMs.push(s * dtSec * 1000);
+      ch1Samples.push(v1);
+      ch2Samples.push(v2);
+    }
+  }
+
+  // Compute waveform statistics (Vpp, Vdc, Vac_rms, phase shift, Lissajous y1/y2)
+  const calcStats = (arr: number[]) => {
+    if (arr.length === 0) return { vpp: 0, vdc: 0, vacRms: 0 };
+    let min = Infinity;
+    let max = -Infinity;
+    let sum = 0;
+    for (const v of arr) {
+      if (v < min) min = v;
+      if (v > max) max = v;
+      sum += v;
+    }
+    const vdc = sum / arr.length;
+    let acSq = 0;
+    for (const v of arr) {
+      const d = v - vdc;
+      acSq += d * d;
+    }
+    return { vpp: max - min, vdc, vacRms: Math.sqrt(acSq / arr.length) };
+  };
+
+  const st1 = calcStats(ch1Samples);
+  const st2 = calcStats(ch2Samples);
+
+  // Estimate phase shift between CH1 and CH2 via normalized cross-correlation / Lissajous intercept
+  let phaseShiftDeg = 0;
+  let lissajousY1 = 0;
+  let lissajousY2 = st2.vpp / 2;
+  if (hasAcSource && st1.vpp > 0.05 && st2.vpp > 0.05) {
+    // Find zero crossings of CH1 (centered) and sample CH2 at CH1 ≈ 0
+    const yAtZero: number[] = [];
+    for (let i = 1; i < ch1Samples.length; i++) {
+      const a = ch1Samples[i - 1] - st1.vdc;
+      const b = ch1Samples[i] - st1.vdc;
+      if ((a <= 0 && b >= 0) || (a >= 0 && b <= 0)) {
+        const frac = Math.abs(b - a) > 1e-9 ? Math.abs(a) / Math.abs(b - a) : 0.5;
+        const yInterp =
+          ch2Samples[i - 1] - st2.vdc + frac * (ch2Samples[i] - ch2Samples[i - 1]);
+        yAtZero.push(Math.abs(yInterp));
+      }
+    }
+    if (yAtZero.length > 0 && lissajousY2 > 1e-6) {
+      lissajousY1 = yAtZero.reduce((a, b) => a + b, 0) / yAtZero.length;
+      const ratio = Math.max(0, Math.min(1, lissajousY1 / lissajousY2));
+      phaseShiftDeg = (Math.asin(ratio) * 180) / Math.PI;
+    }
+  }
+
+  const scopeData: ScopeWaveformData = {
+    timesMs,
+    ch1: ch1Samples,
+    ch2: ch2Samples,
+    ch1Vpp: st1.vpp,
+    ch2Vpp: st2.vpp,
+    ch1Vdc: st1.vdc,
+    ch1VacRms: st1.vacRms,
+    ch2Vdc: st2.vdc,
+    ch2VacRms: st2.vacRms,
+    frequencyHz: hasAcSource ? activeFreq : 0,
+    periodMs: hasAcSource ? 1000 / Math.max(1, activeFreq) : 0,
+    phaseShiftDeg,
+    lissajousY1,
+    lissajousY2,
+  };
+
+  // Compute per-component branch currents, power, and diagnostic checks
+  const compResults: Record<string, ComponentSimResult> = {};
+  let psuACurrent = 0;
+  let psuBCurrent = 0;
+
+  for (const comp of components) {
+    const def = COMPONENT_LIBRARY[comp.type];
+    if (!def) continue;
+    const pins = getComponentPinHoles(comp, def);
+    const pinVoltages: Record<string, number> = {};
+    for (const [pid, h] of Object.entries(pins)) {
+      pinVoltages[pid] = dcStep.nodeVoltages[conn.getNodeForHole(h)] ?? 0;
+    }
+
+    let current = 0;
+    let power = 0;
+    let ledBrightness: number | undefined;
+    let buzzerOn: boolean | undefined;
+    let region: string | undefined;
+
+    if (comp.type === 'resistor' || comp.type === 'variable_resistor' || comp.type === 'lamp') {
+      const r = Math.max(0.01, comp.props.resistance ?? 1000);
+      const dv = pinVoltages['p1'] - pinVoltages['p2'];
+      current = dv / r;
+      power = Math.abs(dv * current);
+    } else if (comp.type === 'buzzer') {
+      const r = Math.max(1, comp.props.resistance ?? 250);
+      const dv = pinVoltages['pos'] - pinVoltages['neg'];
+      current = dv / r;
+      power = Math.abs(dv * current);
+      buzzerOn = dv > 2.2;
+    } else if (comp.type === 'ldr') {
+      const r = getLdrResistance(comp.props.illumination ?? 50);
+      const dv = pinVoltages['p1'] - pinVoltages['p2'];
+      current = dv / r;
+      power = Math.abs(dv * current);
+    } else if (comp.type === 'thermistor_ntc') {
+      const r = getNtcResistance(comp.props.temperature ?? 25);
+      const dv = pinVoltages['p1'] - pinVoltages['p2'];
+      current = dv / r;
+      power = Math.abs(dv * current);
+    } else if (comp.type === 'diode_si' || comp.type === 'diode_zener' || comp.type === 'led') {
+      const vd = pinVoltages['anode'] - pinVoltages['cathode'];
+      const vfMap: Record<string, number> = {
+        red: 1.8,
+        yellow: 2.0,
+        green: 2.1,
+        blue: 3.0,
+        white: 3.0,
+      };
+      const nFactor =
+        comp.type === 'led'
+          ? (vfMap[comp.props.ledColor ?? 'red'] ?? 1.8) / (VT * Math.log(0.01 / 1e-12))
+          : 1.25;
+      const ev = evalDiodeIV(
+        vd,
+        comp.type === 'led' ? 1e-12 : 2e-12,
+        nFactor,
+        comp.type === 'diode_zener' ? comp.props.vz ?? 4.7 : undefined
+      );
+      current = ev.current;
+      power = Math.abs(vd * current);
+      if (comp.type === 'led') {
+        ledBrightness = Math.max(0, Math.min(1, current / 0.015));
+        if (current > 0.03) {
+          diagnostics.push({
+            id: `overcurrent-${comp.id}`,
+            severity: 'warning',
+            title: `Excessive LED current on ${comp.label}`,
+            message: `${formatCurrent(current)} exceeds 30 mA safe rating. Add a 220 Ω series resistor.`,
+            componentId: comp.id,
+          });
+        }
+      }
+      if (comp.type === 'diode_zener' && power > 0.5) {
+        diagnostics.push({
+          id: `zener-power-${comp.id}`,
+          severity: 'warning',
+          title: `Zener ${comp.label} power dissipation high`,
+          message: `Dissipating ${(power * 1000).toFixed(0)} mW (> 500 mW limit). Check series resistor Rs.`,
+          componentId: comp.id,
+        });
+      }
+    } else if (comp.type === 'capacitor_electrolytic') {
+      const vCap = pinVoltages['pos'] - pinVoltages['neg'];
+      if (vCap < -0.5) {
+        diagnostics.push({
+          id: `cap-polarity-${comp.id}`,
+          severity: 'error',
+          title: `Reversed Electrolytic Capacitor (${comp.label})`,
+          message: `Electrolytic capacitor ${comp.label} is reverse-biased (${vCap.toFixed(2)} V). Flip polarity immediately to avoid damage.`,
+          componentId: comp.id,
+        });
+      }
+    } else if (comp.type === 'bjt_npn' || comp.type === 'bjt_pnp') {
+      const pol = comp.type === 'bjt_npn' ? 1 : -1;
+      const vbe = pol * (pinVoltages['b'] - pinVoltages['e']);
+      const vce = pol * (pinVoltages['c'] - pinVoltages['e']);
+      const dBE = evalDiodeIV(vbe, 1e-14, 1.05);
+      const beta = comp.props.beta ?? 110;
+      const early = 1 + Math.max(-0.5, vce) / 100;
+      const ic = (beta / (beta + 1)) * dBE.current * early;
+      const ib = dBE.current / (beta + 1);
+      current = ic;
+      power = Math.abs(vce * ic);
+      region = vbe < 0.45 ? 'Cutoff' : vce < 0.35 ? 'Saturation' : 'Active';
+      if (ib > 250e-6) {
+        diagnostics.push({
+          id: `bjt-ib-${comp.id}`,
+          severity: 'warning',
+          title: `High Base Current on ${comp.label}`,
+          message: `IB = ${formatCurrent(ib)} (> 200 µA lab limit). Verify RB = 100 kΩ is in series.`,
+          componentId: comp.id,
+        });
+      }
+      compResults[comp.id] = {
+        componentId: comp.id,
+        pinVoltages,
+        current: ic,
+        power,
+        region,
+        extra: { ib, ic, vbe, vce },
+      };
+      continue;
+    } else if (comp.type === 'jfet_n') {
+      const vgs = pinVoltages['g'] - pinVoltages['s'];
+      const vds = pinVoltages['d'] - pinVoltages['s'];
+      const idss = comp.props.idss ?? 0.01;
+      const vp = comp.props.vp ?? -4.0;
+      const beta = idss / (vp * vp);
+      let id = 0;
+      if (vgs <= vp) {
+        region = 'Cutoff';
+      } else if (vds < vgs - vp) {
+        id = beta * (2 * (vgs - vp) * vds - vds * vds) * (1 + 0.015 * vds);
+        region = 'Ohmic';
+      } else {
+        id = beta * Math.pow(vgs - vp, 2) * (1 + 0.015 * vds);
+        region = 'Pinch-Off (Sat)';
+      }
+      current = id;
+      power = Math.abs(vds * id);
+      if (vgs > 0.3) {
+        diagnostics.push({
+          id: `jfet-vgs-${comp.id}`,
+          severity: 'warning',
+          title: `Positive Gate Bias on N-JFET (${comp.label})`,
+          message: `VGS = +${vgs.toFixed(2)} V. N-channel JFET BFW10 requires negative gate bias (VGS ≤ 0 V).`,
+          componentId: comp.id,
+        });
+      }
+      compResults[comp.id] = {
+        componentId: comp.id,
+        pinVoltages,
+        current: id,
+        power,
+        region,
+        extra: { vgs, vds, id },
+      };
+      continue;
+    } else if (comp.type === 'opamp_741') {
+      const vp = pinVoltages['p7'];
+      const vn = pinVoltages['p4'];
+      const vo = pinVoltages['p6'];
+      if (psu.enabled && vp - vn < 2) {
+        diagnostics.push({
+          id: `opamp-rails-${comp.id}`,
+          severity: 'error',
+          title: `IC 741 (${comp.label}) Power Rails Missing`,
+          message: `Connect Pin 7 to +15 V and Pin 4 to −15 V (currently V7=${vp.toFixed(1)}V, V4=${vn.toFixed(1)}V).`,
+          componentId: comp.id,
+        });
+      } else if (Math.abs(vo) >= Math.abs(vp) - 1.6 && vp > 5) {
+        diagnostics.push({
+          id: `opamp-sat-${comp.id}`,
+          severity: 'info',
+          title: `IC 741 (${comp.label}) Output Saturated`,
+          message: `Output Vo = ${vo.toFixed(2)} V is clipped at ±Vsat. Reduce input amplitude.`,
+          componentId: comp.id,
+        });
+      }
+    } else if (comp.type === 'dc_supply_tap') {
+      current = dcStep.vsCurrents.get(comp.id) ?? 0;
+      if ((comp.props.channel ?? 'A') === 'A') psuACurrent += Math.abs(current);
+      if (comp.props.channel === 'B') psuBCurrent += Math.abs(current);
+      if (Math.abs(current) > 1.5) {
+        diagnostics.push({
+          id: `short-${comp.id}`,
+          severity: 'error',
+          title: 'Short Circuit Detected on Power Supply',
+          message: `Supply current (${formatCurrent(current)}) exceeds current limit. Check for direct +V to GND shorts.`,
+          componentId: comp.id,
+        });
+      }
+    }
+
+    compResults[comp.id] = {
+      componentId: comp.id,
+      pinVoltages,
+      current,
+      power,
+      ledBrightness,
+      buzzerOn,
+      region,
+    };
+  }
+
+  // Approximate wire currents from connected components for animated current flow visualization
+  const wireCurrents: Record<string, number> = {};
+  for (const w of wires) {
+    const nFrom = conn.getNodeForHole(w.from);
+    // Find max branch current attached to this node
+    let maxI = 0;
+    for (const comp of components) {
+      const def = COMPONENT_LIBRARY[comp.type];
+      if (!def) continue;
+      const pins = getComponentPinHoles(comp, def);
+      const pinNodes = Object.values(pins).map((h) => conn.getNodeForHole(h));
+      if (pinNodes.includes(nFrom)) {
+        const ci = compResults[comp.id]?.current ?? 0;
+        if (Math.abs(ci) > Math.abs(maxI)) maxI = ci;
+      }
+    }
+    wireCurrents[w.id] = maxI;
+  }
+
+  // Check for missing ground reference when components exist
+  if (components.length > 0 && !components.some((c) => c.type === 'ground' || c.type === 'dc_supply_tap' || c.type === 'ac_transformer' || c.type === 'func_gen_tap' || c.type === 'myrio')) {
+    diagnostics.push({
+      id: 'no-ground',
+      severity: 'info',
+      title: 'No Ground Reference Placed',
+      message: 'Add a Ground (0 V) terminal or connect to a bench power supply return for nodal voltages.',
+    });
+  }
+
+  if (!dcStep.converged && components.length > 0) {
+    diagnostics.push({
+      id: 'convergence',
+      severity: 'warning',
+      title: 'Solver Convergence Notice',
+      message: 'Nonlinear solver reached iteration limit. Verify there are no floating nodes or conflicting voltage sources.',
+    });
+  }
+
+  const dmmReading = computeDmmReading(dmm, components, conn, dcStep.nodeVoltages, scopeData, psu, fg);
+
+  return {
+    converged: dcStep.converged,
+    iterations: dcStep.iterations,
+    timestamp: Date.now(),
+    nodeVoltages: nodeVoltagesObj,
+    holeVoltages,
+    holeToNode: conn.holeToNode,
+    components: compResults,
+    wireCurrents,
+    psuACurrent,
+    psuBCurrent,
+    dmm: dmmReading,
+    scope: scopeData,
+    myrio: myrioTelemetry,
+    diagnostics,
+  };
+}

@@ -1,0 +1,1098 @@
+import { create } from 'zustand';
+import { COMPONENT_LIBRARY } from '../data/components';
+import { EXPERIMENTS } from '../data/experiments';
+import { getLdrResistance, runCircuitSimulation } from '../engine/solver';
+import {
+  ComponentProperties,
+  ComponentType,
+  CurrentFlowMode,
+  DmmState,
+  ExperimentPreset,
+  FunctionGeneratorState,
+  HoleId,
+  MyRioState,
+  ObservationRow,
+  OscilloscopeState,
+  PlacedComponent,
+  PowerSupplyState,
+  SimulationResult,
+  ThemeMode,
+  ViewMode,
+  Wire,
+  WireColor,
+  WorkMode,
+} from '../engine/types';
+import { CHALLENGES, VerificationReport, verifyExperimentCircuit } from '../engine/verifier';
+
+export type ActiveTool =
+  | 'select'
+  | 'wire'
+  | 'probe_red'
+  | 'probe_black'
+  | 'scope_ch1'
+  | 'scope_ch2';
+
+export interface SavedCircuit {
+  id: string;
+  name: string;
+  savedAt: string;
+  experimentId: string;
+  components: PlacedComponent[];
+  wires: Wire[];
+}
+
+export interface ToastItem {
+  id: string;
+  type: 'info' | 'success' | 'warning' | 'error';
+  message: string;
+}
+
+interface CircuitSnapshot {
+  components: PlacedComponent[];
+  wires: Wire[];
+}
+
+const DEFAULT_PSU: PowerSupplyState = {
+  enabled: true,
+  chAVoltage: 5.0,
+  chACurrentLimit: 1.0,
+  chBVoltage: 5.0,
+  chBCurrentLimit: 1.0,
+  dualRailEnabled: true,
+  acTransformerEnabled: false,
+  acRmsVoltage: 9,
+  acFrequency: 50,
+};
+
+const DEFAULT_FG: FunctionGeneratorState = {
+  enabled: false,
+  waveform: 'sine',
+  frequency: 1000,
+  amplitudeVpp: 10,
+  dcOffset: 0,
+};
+
+const DEFAULT_DMM: DmmState = {
+  mode: 'DCV',
+  redProbe: null,
+  blackProbe: null,
+  range: 'AUTO',
+};
+
+const DEFAULT_SCOPE: OscilloscopeState = {
+  enabled: false,
+  ch1Probe: null,
+  ch2Probe: null,
+  ch1VoltsPerDiv: 2,
+  ch2VoltsPerDiv: 2,
+  timePerDivMs: 0.5,
+  ch1Coupling: 'DC',
+  ch2Coupling: 'DC',
+  xyMode: false,
+  triggerLevel: 0,
+  paused: false,
+};
+
+const DEFAULT_MYRIO: MyRioState = {
+  enabled: false,
+  mode: 'ldr_pwm',
+  thresholdTempC: 35,
+  baudRate: 9600,
+  uartLog: [],
+};
+
+const STORAGE_SAVED_KEY = 'voltbench_saved_circuits_v1';
+const STORAGE_THEME_KEY = 'voltbench_theme_v1';
+
+function loadSavedCircuits(): SavedCircuit[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_SAVED_KEY);
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadSavedTheme(): ThemeMode {
+  try {
+    const t = localStorage.getItem(STORAGE_THEME_KEY) as ThemeMode | null;
+    if (t === 'light' || t === 'dark' || t === 'system') return t;
+  } catch {
+    // ignore
+  }
+  return 'dark';
+}
+
+function uid(prefix: string): string {
+  return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+// Start with Experiment 3 (Si & Zener V-I Characteristics) loaded so students immediately see a live working circuit
+const INITIAL_EXP = EXPERIMENTS[2];
+
+function buildInitialInstruments(preset: ExperimentPreset) {
+  return {
+    psu: { ...DEFAULT_PSU, ...(preset.powerSupply ?? {}) },
+    fg: { ...DEFAULT_FG, ...(preset.funcGen ?? {}) },
+    dmm: { ...DEFAULT_DMM, ...(preset.dmm ?? {}) },
+    scope: { ...DEFAULT_SCOPE, ...(preset.scope ?? {}) },
+    myrio: { ...DEFAULT_MYRIO, ...(preset.myrio ?? {}) },
+  };
+}
+
+const initInst = buildInitialInstruments(INITIAL_EXP.preset);
+const initSim = runCircuitSimulation({
+  components: INITIAL_EXP.preset.components,
+  wires: INITIAL_EXP.preset.wires,
+  ...initInst,
+});
+
+interface LabState {
+  // Layout & Theme
+  theme: ThemeMode;
+  viewMode: ViewMode;
+  workMode: WorkMode;
+  currentFlowMode: CurrentFlowMode;
+  leftSidebarOpen: boolean;
+  rightSidebarOpen: boolean;
+  bottomPanelOpen: boolean;
+  leftTab: 'experiments' | 'components' | 'saved';
+  rightTab: 'instruments' | 'inspector' | 'manual';
+  bottomTab: 'observations' | 'graphs' | 'console';
+  commandPaletteOpen: boolean;
+  learnModeOpen: boolean;
+
+  // Curriculum & Challenges
+  activeExperimentId: string;
+  activeAltPreset: boolean;
+  guidedStepIndex: number;
+  activeChallengeId: string | null;
+  completedChallenges: string[];
+  challengeResult: { passed: boolean; score: number; feedback: string } | null;
+
+  // Circuit State
+  components: PlacedComponent[];
+  wires: Wire[];
+  selectedComponentId: string | null;
+  selectedWireId: string | null;
+  activeTool: ActiveTool;
+  wireColor: WireColor;
+  pendingWireStart: HoleId | null;
+  hoveredHole: HoleId | null;
+  showVoltageOverlay: boolean;
+
+  // History
+  past: CircuitSnapshot[];
+  future: CircuitSnapshot[];
+
+  // Instruments
+  psu: PowerSupplyState;
+  fg: FunctionGeneratorState;
+  dmm: DmmState;
+  scope: OscilloscopeState;
+  myrio: MyRioState;
+
+  // Simulation & Verification
+  simulation: SimulationResult;
+  verification: VerificationReport | null;
+
+  // Observations & Saved Circuits
+  observations: Record<string, ObservationRow[]>;
+  savedCircuits: SavedCircuit[];
+  toasts: ToastItem[];
+
+  // Actions
+  setTheme: (t: ThemeMode) => void;
+  setViewMode: (v: ViewMode) => void;
+  setWorkMode: (m: WorkMode) => void;
+  setCurrentFlowMode: (m: CurrentFlowMode) => void;
+  setLeftSidebarOpen: (v: boolean) => void;
+  setRightSidebarOpen: (v: boolean) => void;
+  setBottomPanelOpen: (v: boolean) => void;
+  setLeftTab: (t: 'experiments' | 'components' | 'saved') => void;
+  setRightTab: (t: 'instruments' | 'inspector' | 'manual') => void;
+  setBottomTab: (t: 'observations' | 'graphs' | 'console') => void;
+  setCommandPaletteOpen: (v: boolean) => void;
+  setLearnModeOpen: (v: boolean) => void;
+  setShowVoltageOverlay: (v: boolean) => void;
+
+  selectExperiment: (expId: string, loadPreset?: boolean, useAlt?: boolean) => void;
+  loadCurrentExperimentPreset: (useAlt?: boolean) => void;
+  clearWorkspace: () => void;
+  setGuidedStepIndex: (idx: number) => void;
+
+  startChallenge: (challengeId: string) => void;
+  evaluateActiveChallenge: () => void;
+
+  setActiveTool: (tool: ActiveTool) => void;
+  setWireColor: (color: WireColor) => void;
+  setHoveredHole: (hole: HoleId | null) => void;
+  selectComponent: (id: string | null) => void;
+  selectWire: (id: string | null) => void;
+
+  addComponent: (type: ComponentType, col: number, row: number) => void;
+  moveComponent: (id: string, col: number, row: number) => void;
+  rotateComponent: (id: string) => void;
+  updateComponentProps: (id: string, patch: Partial<ComponentProperties>) => void;
+  removeComponent: (id: string) => void;
+
+  handleHoleClick: (hole: HoleId) => void;
+  cancelWire: () => void;
+  removeWire: (id: string) => void;
+
+  undo: () => void;
+  redo: () => void;
+
+  updatePsu: (patch: Partial<PowerSupplyState>) => void;
+  updateFg: (patch: Partial<FunctionGeneratorState>) => void;
+  updateDmm: (patch: Partial<DmmState>) => void;
+  updateScope: (patch: Partial<OscilloscopeState>) => void;
+  updateMyRio: (patch: Partial<MyRioState>) => void;
+
+  runCheckCircuit: () => void;
+  recordCurrentObservation: () => void;
+  runAutoSweep: () => void;
+  deleteObservationRow: (expId: string, rowId: string) => void;
+  clearObservations: (expId: string) => void;
+
+  saveCurrentCircuit: (name: string) => void;
+  loadSavedCircuit: (id: string) => void;
+  deleteSavedCircuit: (id: string) => void;
+
+  pushToast: (type: ToastItem['type'], message: string) => void;
+  dismissToast: (id: string) => void;
+}
+
+export const useLabStore = create<LabState>((set, get) => {
+  const recompute = (
+    components: PlacedComponent[],
+    wires: Wire[],
+    psu: PowerSupplyState,
+    fg: FunctionGeneratorState,
+    dmm: DmmState,
+    scope: OscilloscopeState,
+    myrio: MyRioState
+  ): SimulationResult => {
+    return runCircuitSimulation({ components, wires, psu, fg, dmm, scope, myrio });
+  };
+
+  const pushHistory = (): CircuitSnapshot[] => {
+    const s = get();
+    const snap: CircuitSnapshot = {
+      components: JSON.parse(JSON.stringify(s.components)),
+      wires: JSON.parse(JSON.stringify(s.wires)),
+    };
+    return [...s.past.slice(-29), snap];
+  };
+
+  return {
+    theme: loadSavedTheme(),
+    viewMode: '2d',
+    workMode: 'guided',
+    currentFlowMode: 'conventional',
+    leftSidebarOpen: true,
+    rightSidebarOpen: true,
+    bottomPanelOpen: true,
+    leftTab: 'experiments',
+    rightTab: 'instruments',
+    bottomTab: 'observations',
+    commandPaletteOpen: false,
+    learnModeOpen: false,
+
+    activeExperimentId: INITIAL_EXP.id,
+    activeAltPreset: false,
+    guidedStepIndex: 0,
+    activeChallengeId: null,
+    completedChallenges: [],
+    challengeResult: null,
+
+    components: JSON.parse(JSON.stringify(INITIAL_EXP.preset.components)),
+    wires: JSON.parse(JSON.stringify(INITIAL_EXP.preset.wires)),
+    selectedComponentId: null,
+    selectedWireId: null,
+    activeTool: 'select',
+    wireColor: '#ef4444',
+    pendingWireStart: null,
+    hoveredHole: null,
+    showVoltageOverlay: false,
+
+    past: [],
+    future: [],
+
+    ...initInst,
+    simulation: initSim,
+    verification: null,
+
+    observations: {},
+    savedCircuits: loadSavedCircuits(),
+    toasts: [],
+
+    setTheme: (theme) => {
+      try {
+        localStorage.setItem(STORAGE_THEME_KEY, theme);
+      } catch {
+        // ignore
+      }
+      set({ theme });
+    },
+    setViewMode: (viewMode) => set({ viewMode }),
+    setWorkMode: (workMode) => set({ workMode }),
+    setCurrentFlowMode: (currentFlowMode) => set({ currentFlowMode }),
+    setLeftSidebarOpen: (leftSidebarOpen) => set({ leftSidebarOpen }),
+    setRightSidebarOpen: (rightSidebarOpen) => set({ rightSidebarOpen }),
+    setBottomPanelOpen: (bottomPanelOpen) => set({ bottomPanelOpen }),
+    setLeftTab: (leftTab) => set({ leftTab }),
+    setRightTab: (rightTab) => set({ rightTab }),
+    setBottomTab: (bottomTab) => set({ bottomTab }),
+    setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
+    setLearnModeOpen: (learnModeOpen) => set({ learnModeOpen }),
+    setShowVoltageOverlay: (showVoltageOverlay) => set({ showVoltageOverlay }),
+
+    selectExperiment: (expId, loadPreset = true, useAlt = false) => {
+      const exp = EXPERIMENTS.find((e) => e.id === expId);
+      if (!exp) return;
+      const preset = useAlt && exp.altPreset ? exp.altPreset : exp.preset;
+      if (!loadPreset) {
+        set({ activeExperimentId: expId, activeChallengeId: null, guidedStepIndex: 0, verification: null });
+        return;
+      }
+      const inst = buildInitialInstruments(preset);
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(preset.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(preset.wires));
+      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      set({
+        activeExperimentId: expId,
+        activeAltPreset: useAlt && Boolean(exp.altPreset),
+        activeChallengeId: null,
+        challengeResult: null,
+        guidedStepIndex: 0,
+        components,
+        wires,
+        selectedComponentId: null,
+        selectedWireId: null,
+        pendingWireStart: null,
+        verification: null,
+        ...inst,
+        simulation,
+      });
+      get().pushToast('info', `Loaded Exp ${exp.number}: ${useAlt && exp.altPresetName ? exp.altPresetName : exp.shortTitle}`);
+    },
+
+    loadCurrentExperimentPreset: (useAlt = false) => {
+      const s = get();
+      s.selectExperiment(s.activeExperimentId, true, useAlt);
+    },
+
+    clearWorkspace: () => {
+      const s = get();
+      const past = pushHistory();
+      const simulation = recompute([], [], s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past,
+        future: [],
+        components: [],
+        wires: [],
+        selectedComponentId: null,
+        selectedWireId: null,
+        pendingWireStart: null,
+        verification: null,
+        simulation,
+      });
+      s.pushToast('info', 'Breadboard cleared. Drag components from the library to build independently.');
+    },
+
+    setGuidedStepIndex: (guidedStepIndex) => set({ guidedStepIndex }),
+
+    startChallenge: (challengeId) => {
+      const ch = CHALLENGES.find((c) => c.id === challengeId);
+      if (!ch) return;
+      const inst = buildInitialInstruments(ch.starterPreset);
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(ch.starterPreset.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(ch.starterPreset.wires));
+      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      set({
+        workMode: 'challenge',
+        activeChallengeId: challengeId,
+        challengeResult: null,
+        components,
+        wires,
+        selectedComponentId: null,
+        selectedWireId: null,
+        pendingWireStart: null,
+        ...inst,
+        simulation,
+      });
+      get().pushToast('info', `Challenge started: ${ch.title}`);
+    },
+
+    evaluateActiveChallenge: () => {
+      const s = get();
+      const ch = CHALLENGES.find((c) => c.id === s.activeChallengeId);
+      if (!ch) return;
+      const res = ch.evaluate(s.components, s.wires, s.simulation);
+      const completed = res.passed
+        ? Array.from(new Set([...s.completedChallenges, ch.id]))
+        : s.completedChallenges;
+      set({ challengeResult: res, completedChallenges: completed });
+      s.pushToast(res.passed ? 'success' : 'warning', res.feedback);
+    },
+
+    setActiveTool: (activeTool) => set({ activeTool, pendingWireStart: null }),
+    setWireColor: (wireColor) => set({ wireColor }),
+    setHoveredHole: (hoveredHole) => set({ hoveredHole }),
+    selectComponent: (id) =>
+      set((s) => ({
+        selectedComponentId: id,
+        selectedWireId: null,
+        rightTab: id ? 'inspector' : s.rightTab,
+      })),
+    selectWire: (id) => set({ selectedWireId: id, selectedComponentId: null }),
+
+    addComponent: (type, col, row) => {
+      const s = get();
+      const def = COMPONENT_LIBRARY[type];
+      if (!def) return;
+      const past = pushHistory();
+      const count = s.components.filter((c) => c.type === type).length + 1;
+      const prefixMap: Partial<Record<ComponentType, string>> = {
+        resistor: 'R',
+        variable_resistor: 'RL',
+        potentiometer: 'POT',
+        capacitor_ceramic: 'C',
+        capacitor_electrolytic: 'C',
+        inductor: 'L',
+        diode_si: 'D',
+        diode_zener: 'Z',
+        led: 'LED',
+        bjt_npn: 'Q',
+        bjt_pnp: 'Q',
+        jfet_n: 'J',
+        mosfet_n: 'M',
+        opamp_741: 'U',
+        opamp_358: 'U',
+        ic_555: 'U',
+        battery: 'B',
+        ground: 'GND',
+      };
+      const label = `${prefixMap[type] ?? def.shortName}${count}`;
+      const clampedRow = def.isDip ? 4 : Math.max(0, Math.min(9, row));
+      const clampedCol = Math.max(1, Math.min(58, col));
+      const newComp: PlacedComponent = {
+        id: uid('c'),
+        type,
+        label,
+        col: clampedCol,
+        row: clampedRow,
+        rotation: 0,
+        props: { ...def.defaultProps },
+      };
+      const components = [...s.components, newComp];
+      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past,
+        future: [],
+        components,
+        selectedComponentId: newComp.id,
+        rightTab: 'inspector',
+        simulation,
+      });
+    },
+
+    moveComponent: (id, col, row) => {
+      const s = get();
+      const target = s.components.find((c) => c.id === id);
+      if (!target) return;
+      const def = COMPONENT_LIBRARY[target.type];
+      const clampedRow = def?.isDip ? 4 : Math.max(0, Math.min(9, row));
+      const clampedCol = Math.max(1, Math.min(60, col));
+      if (target.col === clampedCol && target.row === clampedRow) return;
+      const past = pushHistory();
+      const components = s.components.map((c) =>
+        c.id === id ? { ...c, col: clampedCol, row: clampedRow } : c
+      );
+      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({ past, future: [], components, simulation });
+    },
+
+    rotateComponent: (id) => {
+      const s = get();
+      const target = s.components.find((c) => c.id === id);
+      if (!target || COMPONENT_LIBRARY[target.type]?.isDip) return;
+      const past = pushHistory();
+      const nextRot = ((target.rotation + 90) % 360) as 0 | 90 | 180 | 270;
+      const components = s.components.map((c) => (c.id === id ? { ...c, rotation: nextRot } : c));
+      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({ past, future: [], components, simulation });
+    },
+
+    updateComponentProps: (id, patch) => {
+      const s = get();
+      const components = s.components.map((c) =>
+        c.id === id ? { ...c, props: { ...c.props, ...patch } } : c
+      );
+      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({ components, simulation });
+    },
+
+    removeComponent: (id) => {
+      const s = get();
+      const past = pushHistory();
+      const components = s.components.filter((c) => c.id !== id);
+      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past,
+        future: [],
+        components,
+        selectedComponentId: s.selectedComponentId === id ? null : s.selectedComponentId,
+        simulation,
+      });
+    },
+
+    handleHoleClick: (hole) => {
+      const s = get();
+      if (s.activeTool === 'probe_red') {
+        const dmm = { ...s.dmm, redProbe: hole };
+        const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
+        set({ dmm, simulation, activeTool: 'select' });
+        s.pushToast('info', 'DMM Red (+) probe placed.');
+        return;
+      }
+      if (s.activeTool === 'probe_black') {
+        const dmm = { ...s.dmm, blackProbe: hole };
+        const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
+        set({ dmm, simulation, activeTool: 'select' });
+        s.pushToast('info', 'DMM Black (−) probe placed.');
+        return;
+      }
+      if (s.activeTool === 'scope_ch1') {
+        const scope = { ...s.scope, enabled: true, ch1Probe: hole };
+        const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
+        set({ scope, simulation, activeTool: 'select' });
+        s.pushToast('info', 'CRO CH1 probe attached.');
+        return;
+      }
+      if (s.activeTool === 'scope_ch2') {
+        const scope = { ...s.scope, enabled: true, ch2Probe: hole };
+        const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
+        set({ scope, simulation, activeTool: 'select' });
+        s.pushToast('info', 'CRO CH2 probe attached.');
+        return;
+      }
+
+      // Wire tool or quick-wire click
+      if (s.activeTool === 'wire' || s.pendingWireStart) {
+        if (!s.pendingWireStart) {
+          set({ pendingWireStart: hole });
+        } else if (s.pendingWireStart === hole) {
+          set({ pendingWireStart: null });
+        } else {
+          const past = pushHistory();
+          const newWire: Wire = {
+            id: uid('w'),
+            from: s.pendingWireStart,
+            to: hole,
+            color: s.wireColor,
+          };
+          const wires = [...s.wires, newWire];
+          const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+          set({ past, future: [], wires, pendingWireStart: null, simulation });
+        }
+      }
+    },
+
+    cancelWire: () => set({ pendingWireStart: null }),
+
+    removeWire: (id) => {
+      const s = get();
+      const past = pushHistory();
+      const wires = s.wires.filter((w) => w.id !== id);
+      const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past,
+        future: [],
+        wires,
+        selectedWireId: s.selectedWireId === id ? null : s.selectedWireId,
+        simulation,
+      });
+    },
+
+    undo: () => {
+      const s = get();
+      if (s.past.length === 0) return;
+      const prev = s.past[s.past.length - 1];
+      const currentSnap: CircuitSnapshot = {
+        components: JSON.parse(JSON.stringify(s.components)),
+        wires: JSON.parse(JSON.stringify(s.wires)),
+      };
+      const simulation = recompute(prev.components, prev.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past: s.past.slice(0, -1),
+        future: [currentSnap, ...s.future.slice(0, 29)],
+        components: prev.components,
+        wires: prev.wires,
+        simulation,
+      });
+    },
+
+    redo: () => {
+      const s = get();
+      if (s.future.length === 0) return;
+      const next = s.future[0];
+      const currentSnap: CircuitSnapshot = {
+        components: JSON.parse(JSON.stringify(s.components)),
+        wires: JSON.parse(JSON.stringify(s.wires)),
+      };
+      const simulation = recompute(next.components, next.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past: [...s.past, currentSnap],
+        future: s.future.slice(1),
+        components: next.components,
+        wires: next.wires,
+        simulation,
+      });
+    },
+
+    updatePsu: (patch) => {
+      const s = get();
+      const psu = { ...s.psu, ...patch };
+      const simulation = recompute(s.components, s.wires, psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({ psu, simulation });
+    },
+
+    updateFg: (patch) => {
+      const s = get();
+      const fg = { ...s.fg, ...patch };
+      const simulation = recompute(s.components, s.wires, s.psu, fg, s.dmm, s.scope, s.myrio);
+      set({ fg, simulation });
+    },
+
+    updateDmm: (patch) => {
+      const s = get();
+      const dmm = { ...s.dmm, ...patch };
+      const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
+      set({ dmm, simulation });
+    },
+
+    updateScope: (patch) => {
+      const s = get();
+      const scope = { ...s.scope, ...patch };
+      const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
+      set({ scope, simulation });
+    },
+
+    updateMyRio: (patch) => {
+      const s = get();
+      const myrio = { ...s.myrio, ...patch };
+      const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, s.scope, myrio);
+      set({ myrio, simulation });
+    },
+
+    runCheckCircuit: () => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      if (!exp) return;
+      const report = verifyExperimentCircuit(exp, s.components, s.wires, s.simulation);
+      set({ verification: report, rightTab: 'manual', rightSidebarOpen: true });
+      s.pushToast(report.passed ? 'success' : 'error', report.summary);
+    },
+
+    recordCurrentObservation: () => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      if (!exp) return;
+      const sim = s.simulation;
+      let values: Record<string, number | string> = {};
+
+      if (exp.id === 'exp-1') {
+        const comp = s.components.find((c) => c.id === s.selectedComponentId) ?? s.components[0];
+        values = {
+          label: comp?.label ?? 'R1',
+          bands: comp?.type === 'resistor' ? '4-Band EIA' : comp?.type ?? '-',
+          value: comp?.props.resistance ?? comp?.props.capacitance ?? 0,
+          tolerance: '±5%',
+        };
+      } else if (exp.id === 'exp-2') {
+        values = {
+          device: s.dmm.redProbe && s.dmm.blackProbe ? `${s.dmm.redProbe} → ${s.dmm.blackProbe}` : 'DUT',
+          mode: s.dmm.mode,
+          reading: sim.dmm.display,
+          status: sim.dmm.overRange ? 'Open / Rev' : 'Good',
+        };
+      } else if (exp.id === 'exp-3') {
+        const diode = s.components.find((c) => c.type === 'diode_si' || c.type === 'diode_zener');
+        const dr = diode ? sim.components[diode.id] : undefined;
+        const vd = dr ? Math.abs(dr.pinVoltages['anode'] - dr.pinVoltages['cathode']) : Math.abs(sim.dmm.value ?? 0);
+        const idMa = dr ? Math.abs(dr.current) * 1000 : 0;
+        values = {
+          vs: Number(s.psu.chAVoltage.toFixed(2)),
+          vd: Number(vd.toFixed(3)),
+          id_ma: Number(idMa.toFixed(3)),
+          r_static: idMa > 0.005 ? Number(((vd / (idMa / 1000))).toFixed(1)) : '∞',
+        };
+      } else if (exp.id === 'exp-4') {
+        const vr = s.components.find((c) => c.type === 'variable_resistor');
+        const cap = s.components.find((c) => c.type === 'capacitor_ceramic');
+        const rVal = vr?.props.resistance ?? 1600;
+        const cVal = cap?.props.capacitance ?? 1e-7;
+        const phiTh = (Math.atan(2 * Math.PI * s.fg.frequency * rVal * cVal) * 180) / Math.PI;
+        const phiPrac = sim.scope.phaseShiftDeg;
+        const err = phiTh > 0.1 ? (Math.abs(phiPrac - phiTh) / phiTh) * 100 : 0;
+        values = {
+          r_ohm: Math.round(rVal),
+          freq: s.fg.frequency,
+          phi_prac: Number(phiPrac.toFixed(1)),
+          phi_th: Number(phiTh.toFixed(1)),
+          err: Number(err.toFixed(1)),
+        };
+      } else if (exp.id === 'exp-5' || exp.id === 'exp-6') {
+        const rl = s.components.find((c) => c.type === 'variable_resistor');
+        const vdc = Math.abs(sim.scope.ch2Vdc);
+        const vac = sim.scope.ch2VacRms;
+        const r = vdc > 0.05 ? vac / vdc : 0;
+        values = {
+          rl: Math.round(rl?.props.resistance ?? 1000),
+          vdc: Number(vdc.toFixed(3)),
+          vac: Number(vac.toFixed(3)),
+          ripple: Number(r.toFixed(4)),
+        };
+      } else if (exp.id === 'exp-7') {
+        const rl = s.components.find((c) => c.type === 'variable_resistor');
+        const rVal = rl?.props.resistance ?? 1000;
+        const rRes = rl ? sim.components[rl.id] : undefined;
+        const vl = rRes ? Math.abs(rRes.pinVoltages['p1'] - rRes.pinVoltages['p2']) : 0;
+        const ilMa = (vl / rVal) * 1000;
+        values = {
+          vs: Number(s.psu.chAVoltage.toFixed(2)),
+          rl: Math.round(rVal),
+          il_ma: Number(ilMa.toFixed(2)),
+          vl: Number(vl.toFixed(3)),
+        };
+      } else if (exp.id === 'exp-8') {
+        const q = s.components.find((c) => c.type === 'bjt_npn');
+        const qr = q ? sim.components[q.id] : undefined;
+        values = {
+          vce: Number(Number(qr?.extra?.vce ?? 0).toFixed(2)),
+          ib_ua: Number((Number(qr?.extra?.ib ?? 0) * 1e6).toFixed(1)),
+          ic_ma: Number((Number(qr?.extra?.ic ?? 0) * 1e3).toFixed(2)),
+          vbe: Number(Number(qr?.extra?.vbe ?? 0).toFixed(3)),
+        };
+      } else if (exp.id === 'exp-9') {
+        const j = s.components.find((c) => c.type === 'jfet_n');
+        const jr = j ? sim.components[j.id] : undefined;
+        values = {
+          vgs: Number(Number(jr?.extra?.vgs ?? 0).toFixed(2)),
+          vds: Number(Number(jr?.extra?.vds ?? 0).toFixed(2)),
+          id_ma: Number((Number(jr?.extra?.id ?? 0) * 1e3).toFixed(2)),
+          region: jr?.region ?? '-',
+        };
+      } else if (exp.id === 'exp-10') {
+        const u1 = s.components.find((c) => c.type === 'opamp_741');
+        const vo = u1 ? sim.components[u1.id]?.pinVoltages['p6'] ?? 0 : 0;
+        const vin = s.psu.chAVoltage;
+        const vth = -10 * vin;
+        const err = Math.abs(vth) > 0.01 ? (Math.abs(vo - vth) / Math.abs(vth)) * 100 : 0;
+        values = {
+          vin: Number(vin.toFixed(2)),
+          vout_th: Number(vth.toFixed(2)),
+          vout_prac: Number(vo.toFixed(2)),
+          err: Number(err.toFixed(2)),
+        };
+      } else if (exp.id === 'exp-11') {
+        values = {
+          circuit: s.activeAltPreset ? 'Differentiator' : 'Integrator',
+          freq: s.fg.frequency,
+          vin_pp: Number(sim.scope.ch1Vpp.toFixed(2)),
+          vout_pp: Number(sim.scope.ch2Vpp.toFixed(2)),
+          shape: s.activeAltPreset ? 'Inverted Spikes' : 'Inverted Triangle',
+        };
+      } else if (exp.id === 'exp-12') {
+        const ldr = s.components.find((c) => c.type === 'ldr');
+        const illum = ldr?.props.illumination ?? 50;
+        values = {
+          illum,
+          r_ldr: Number((getLdrResistance(illum) / 1000).toFixed(2)),
+          v_ai0: Number(sim.myrio.ai0Voltage.toFixed(2)),
+          adc: sim.myrio.ai0Adc12Bit,
+          pwm: sim.myrio.pwmDutyPercent,
+        };
+      } else if (exp.id === 'exp-13') {
+        values = {
+          vout: Number(sim.myrio.ai0Voltage.toFixed(3)),
+          temp: Number(sim.myrio.tempC.toFixed(1)),
+          buzzer: sim.myrio.buzzerOn ? 'ON' : 'OFF',
+          bt: sim.myrio.btMessage,
+        };
+      }
+
+      const row: ObservationRow = { id: uid('obs'), values };
+      const existing = s.observations[exp.id] ?? [];
+      set({
+        observations: { ...s.observations, [exp.id]: [...existing, row] },
+        bottomPanelOpen: true,
+      });
+      s.pushToast('success', `Recorded reading #${existing.length + 1} from live simulation.`);
+    },
+
+    runAutoSweep: () => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      if (!exp) return;
+      const rows: ObservationRow[] = [];
+
+      const runPoint = (
+        components: PlacedComponent[],
+        psu: PowerSupplyState,
+        fg: FunctionGeneratorState
+      ) => runCircuitSimulation({ components, wires: s.wires, psu, fg, dmm: s.dmm, scope: s.scope, myrio: s.myrio });
+
+      if (exp.id === 'exp-3') {
+        const vsSteps = s.activeAltPreset
+          ? [0, 1, 2, 3, 4, 4.5, 5, 6, 8, 10, 12, 15]
+          : [0, 0.2, 0.4, 0.5, 0.6, 0.7, 1.0, 2.0, 4.0, 6.0, 8.0, 10.0];
+        for (const vs of vsSteps) {
+          const sim = runPoint(s.components, { ...s.psu, enabled: true, chAVoltage: vs }, s.fg);
+          const diode = s.components.find((c) => c.type === 'diode_si' || c.type === 'diode_zener');
+          const dr = diode ? sim.components[diode.id] : undefined;
+          const vd = dr ? Math.abs(dr.pinVoltages['anode'] - dr.pinVoltages['cathode']) : 0;
+          const idMa = dr ? Math.abs(dr.current) * 1000 : 0;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              vs,
+              vd: Number(vd.toFixed(3)),
+              id_ma: Number(idMa.toFixed(3)),
+              r_static: idMa > 0.01 ? Number((vd / (idMa / 1000)).toFixed(1)) : '∞',
+            },
+          });
+        }
+      } else if (exp.id === 'exp-4') {
+        const rSteps = [500, 1000, 1600, 2200, 4700, 8200];
+        for (const rVal of rSteps) {
+          const comps = s.components.map((c) =>
+            c.type === 'variable_resistor' ? { ...c, props: { ...c.props, resistance: rVal } } : c
+          );
+          const sim = runPoint(comps, s.psu, { ...s.fg, enabled: true });
+          const phiTh = (Math.atan(2 * Math.PI * s.fg.frequency * rVal * 1e-7) * 180) / Math.PI;
+          const phiPrac = sim.scope.phaseShiftDeg;
+          const err = phiTh > 0.1 ? (Math.abs(phiPrac - phiTh) / phiTh) * 100 : 0;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              r_ohm: rVal,
+              freq: s.fg.frequency,
+              phi_prac: Number(phiPrac.toFixed(1)),
+              phi_th: Number(phiTh.toFixed(1)),
+              err: Number(err.toFixed(1)),
+            },
+          });
+        }
+      } else if (exp.id === 'exp-5' || exp.id === 'exp-6') {
+        const rlSteps = [220, 470, 1000, 2200, 4700, 10000];
+        for (const rlVal of rlSteps) {
+          const comps = s.components.map((c) =>
+            c.type === 'variable_resistor' ? { ...c, props: { ...c.props, resistance: rlVal } } : c
+          );
+          const sim = runPoint(comps, { ...s.psu, enabled: true, acTransformerEnabled: true }, s.fg);
+          const vdc = Math.abs(sim.scope.ch2Vdc);
+          const vac = sim.scope.ch2VacRms;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              rl: rlVal,
+              vdc: Number(vdc.toFixed(3)),
+              vac: Number(vac.toFixed(3)),
+              ripple: Number((vdc > 0.05 ? vac / vdc : 0).toFixed(4)),
+            },
+          });
+        }
+      } else if (exp.id === 'exp-7') {
+        const vsSteps = [2, 4, 6, 8, 10, 11, 12, 13, 14, 15];
+        for (const vs of vsSteps) {
+          const sim = runPoint(s.components, { ...s.psu, enabled: true, chAVoltage: vs }, s.fg);
+          const rl = s.components.find((c) => c.type === 'variable_resistor');
+          const rVal = rl?.props.resistance ?? 1000;
+          const rRes = rl ? sim.components[rl.id] : undefined;
+          const vl = rRes ? Math.abs(rRes.pinVoltages['p1'] - rRes.pinVoltages['p2']) : 0;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              vs,
+              rl: rVal,
+              il_ma: Number(((vl / rVal) * 1000).toFixed(2)),
+              vl: Number(vl.toFixed(3)),
+            },
+          });
+        }
+      } else if (exp.id === 'exp-8') {
+        const vceSteps = [0, 0.2, 0.5, 1, 2, 4, 6, 8, 10];
+        for (const vcc of vceSteps) {
+          const sim = runPoint(s.components, { ...s.psu, enabled: true, chBVoltage: vcc }, s.fg);
+          const q = s.components.find((c) => c.type === 'bjt_npn');
+          const qr = q ? sim.components[q.id] : undefined;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              vce: Number(Number(qr?.extra?.vce ?? 0).toFixed(2)),
+              ib_ua: Number((Number(qr?.extra?.ib ?? 0) * 1e6).toFixed(1)),
+              ic_ma: Number((Number(qr?.extra?.ic ?? 0) * 1e3).toFixed(2)),
+              vbe: Number(Number(qr?.extra?.vbe ?? 0).toFixed(3)),
+            },
+          });
+        }
+      } else if (exp.id === 'exp-9') {
+        const vddSteps = [0, 1, 2, 4, 6, 8, 10, 12, 14];
+        for (const vdd of vddSteps) {
+          const sim = runPoint(s.components, { ...s.psu, enabled: true, chBVoltage: vdd }, s.fg);
+          const j = s.components.find((c) => c.type === 'jfet_n');
+          const jr = j ? sim.components[j.id] : undefined;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              vgs: Number(Number(jr?.extra?.vgs ?? 0).toFixed(2)),
+              vds: Number(Number(jr?.extra?.vds ?? 0).toFixed(2)),
+              id_ma: Number((Number(jr?.extra?.id ?? 0) * 1e3).toFixed(2)),
+              region: jr?.region ?? '-',
+            },
+          });
+        }
+      } else if (exp.id === 'exp-10') {
+        const vinSteps = [0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.5];
+        for (const vin of vinSteps) {
+          const sim = runPoint(s.components, { ...s.psu, enabled: true, chAVoltage: vin, dualRailEnabled: true }, s.fg);
+          const u1 = s.components.find((c) => c.type === 'opamp_741');
+          const vo = u1 ? sim.components[u1.id]?.pinVoltages['p6'] ?? 0 : 0;
+          const vth = -10 * vin;
+          rows.push({
+            id: uid('obs'),
+            values: {
+              vin,
+              vout_th: Number(vth.toFixed(2)),
+              vout_prac: Number(vo.toFixed(2)),
+              err: Number(((Math.abs(vo - vth) / Math.abs(vth)) * 100).toFixed(2)),
+            },
+          });
+        }
+      } else if (exp.id === 'exp-12') {
+        const illumSteps = [0, 25, 50, 75, 100];
+        for (const illum of illumSteps) {
+          const comps = s.components.map((c) =>
+            c.type === 'ldr' ? { ...c, props: { ...c.props, illumination: illum } } : c
+          );
+          const sim = runPoint(comps, { ...s.psu, enabled: true }, s.fg);
+          rows.push({
+            id: uid('obs'),
+            values: {
+              illum,
+              r_ldr: Number((getLdrResistance(illum) / 1000).toFixed(2)),
+              v_ai0: Number(sim.myrio.ai0Voltage.toFixed(2)),
+              adc: sim.myrio.ai0Adc12Bit,
+              pwm: sim.myrio.pwmDutyPercent,
+            },
+          });
+        }
+      } else if (exp.id === 'exp-13') {
+        const tempSteps = [25, 30, 34, 36, 40, 45];
+        for (const temp of tempSteps) {
+          const comps = s.components.map((c) =>
+            c.type === 'lm35' ? { ...c, props: { ...c.props, temperature: temp } } : c
+          );
+          const sim = runPoint(comps, { ...s.psu, enabled: true }, s.fg);
+          rows.push({
+            id: uid('obs'),
+            values: {
+              vout: Number(sim.myrio.ai0Voltage.toFixed(3)),
+              temp: Number(sim.myrio.tempC.toFixed(1)),
+              buzzer: sim.myrio.buzzerOn ? 'ON' : 'OFF',
+              bt: sim.myrio.btMessage,
+            },
+          });
+        }
+      } else {
+        s.recordCurrentObservation();
+        return;
+      }
+
+      set({
+        observations: { ...s.observations, [exp.id]: rows },
+        bottomPanelOpen: true,
+        bottomTab: 'graphs',
+      });
+      s.pushToast('success', `Generated ${rows.length} live simulated readings & updated plot.`);
+    },
+
+    deleteObservationRow: (expId, rowId) =>
+      set((s) => ({
+        observations: {
+          ...s.observations,
+          [expId]: (s.observations[expId] ?? []).filter((r) => r.id !== rowId),
+        },
+      })),
+
+    clearObservations: (expId) =>
+      set((s) => ({
+        observations: { ...s.observations, [expId]: [] },
+      })),
+
+    saveCurrentCircuit: (name) => {
+      const s = get();
+      const item: SavedCircuit = {
+        id: uid('save'),
+        name: name.trim() || `Circuit ${s.savedCircuits.length + 1}`,
+        savedAt: new Date().toLocaleString(),
+        experimentId: s.activeExperimentId,
+        components: JSON.parse(JSON.stringify(s.components)),
+        wires: JSON.parse(JSON.stringify(s.wires)),
+      };
+      const next = [item, ...s.savedCircuits];
+      try {
+        localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      set({ savedCircuits: next });
+      s.pushToast('success', `Saved circuit "${item.name}".`);
+    },
+
+    loadSavedCircuit: (id) => {
+      const s = get();
+      const item = s.savedCircuits.find((c) => c.id === id);
+      if (!item) return;
+      const past = pushHistory();
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(item.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(item.wires));
+      const simulation = recompute(components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past,
+        future: [],
+        activeExperimentId: item.experimentId,
+        components,
+        wires,
+        selectedComponentId: null,
+        selectedWireId: null,
+        simulation,
+      });
+      s.pushToast('info', `Loaded saved circuit "${item.name}".`);
+    },
+
+    deleteSavedCircuit: (id) => {
+      const s = get();
+      const next = s.savedCircuits.filter((c) => c.id !== id);
+      try {
+        localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      set({ savedCircuits: next });
+    },
+
+    pushToast: (type, message) => {
+      const id = uid('toast');
+      set((s) => ({ toasts: [...s.toasts.slice(-3), { id, type, message }] }));
+      setTimeout(() => {
+        get().dismissToast(id);
+      }, 3600);
+    },
+
+    dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+  };
+});

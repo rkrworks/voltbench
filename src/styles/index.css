@@ -1,0 +1,107 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #f6f6f3;
+  --surface: #ffffff;
+  --panel: #fbfbfa;
+  --elevated: #f1f1ed;
+  --border: rgba(20, 24, 31, 0.11);
+  --border-strong: rgba(20, 24, 31, 0.22);
+  --ink: #14181f;
+  --muted: #5b6472;
+  --accent: #0f766e;
+  --accent-hover: #0d9488;
+  --accent-soft: rgba(15, 118, 110, 0.1);
+  --amber: #b45309;
+  --danger: #dc2626;
+  --success: #15803d;
+}
+
+.dark {
+  --bg: #0c0f14;
+  --surface: #12161e;
+  --panel: #151a23;
+  --elevated: #1c222e;
+  --border: rgba(235, 240, 247, 0.1);
+  --border-strong: rgba(235, 240, 247, 0.2);
+  --ink: #edf1f7;
+  --muted: #8b95a5;
+  --accent: #14b8a6;
+  --accent-hover: #2dd4bf;
+  --accent-soft: rgba(20, 184, 166, 0.14);
+  --amber: #f59e0b;
+  --danger: #ef4444;
+  --success: #22c55e;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  width: 100%;
+  overflow: hidden;
+  font-family: 'Inter', system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  background-color: var(--bg);
+  color: var(--ink);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Precision engineering scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--muted);
+}
+
+/* Focus ring per design system */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Current flow animation */
+@keyframes currentFlowForward {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes currentFlowReverse {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 24;
+  }
+}
+
+.animate-current-fwd {
+  animation: currentFlowForward 0.8s linear infinite;
+}
+
+.animate-current-rev {
+  animation: currentFlowReverse 0.8s linear infinite;
+}
