@@ -1,7 +1,7 @@
 {
   "name": "voltbench",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "VoltBench — Interactive 2D/3D Virtual Basic Electronics Laboratory for the CBIT R-26 ECE Curriculum",
   "type": "module",
   "scripts": {

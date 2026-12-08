@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   Maximize2,
@@ -37,7 +37,7 @@ import { useLabStore } from '../../store/labStore';
 const PITCH = 18;
 const BOARD_PAD_X = 48;
 const BOARD_PAD_Y = 34;
-const BOARD_W = BOARD_PAD_X * 2 + (BREADBOARD_COLS - 1) * PITCH; // ~1212
+const BOARD_W = BOARD_PAD_X * 2 + (BREADBOARD_COLS - 1) * PITCH; // 1212
 const RAIL_TOP_POS_Y = BOARD_PAD_Y + 14;
 const RAIL_TOP_NEG_Y = BOARD_PAD_Y + 32;
 const MAIN_TOP_Y = BOARD_PAD_Y + 66; // rows 0..4 (a..e)
@@ -94,8 +94,171 @@ function xyToNearestMainHole(x: number, y: number): { col: number; row: number }
   return { col, row };
 }
 
+interface StaticGridProps {
+  isDark: boolean;
+  onHoleEnter: (hole: HoleId) => void;
+  onHoleLeave: () => void;
+  onHoleClick: (hole: HoleId) => void;
+}
+
+const StaticBreadboardGrid = React.memo<StaticGridProps>(
+  ({ isDark, onHoleEnter, onHoleLeave, onHoleClick }) => {
+    const boardBg = isDark ? '#161b24' : '#f4f1e8';
+    const boardStroke = isDark ? '#2a3342' : '#cfc8b6';
+    const holeFill = isDark ? '#0a0d12' : '#2d2b26';
+    const trenchFill = isDark ? '#0e1219' : '#e6e1d3';
+    const textSilk = isDark ? '#78869b' : '#57534e';
+
+    return (
+      <g>
+        {/* 840-Point Breadboard Outer Chassis */}
+        <rect
+          x={10}
+          y={10}
+          width={BOARD_W - 20}
+          height={BOARD_H - 20}
+          rx={10}
+          fill={boardBg}
+          stroke={boardStroke}
+          strokeWidth={2}
+          data-bg="true"
+        />
+
+        {/* Top Power Rail Stripes (+ Red, - Blue) */}
+        <line x1={BOARD_PAD_X} y1={RAIL_TOP_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
+        <line x1={BOARD_PAD_X} y1={RAIL_TOP_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
+        <text x={28} y={RAIL_TOP_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
+        <text x={28} y={RAIL_TOP_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
+
+        {/* Bottom Power Rail Stripes */}
+        <line x1={BOARD_PAD_X} y1={RAIL_BOT_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
+        <line x1={BOARD_PAD_X} y1={RAIL_BOT_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
+        <text x={28} y={RAIL_BOT_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
+        <text x={28} y={RAIL_BOT_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
+
+        {/* Central DIP IC Isolation Trench */}
+        <rect
+          x={BOARD_PAD_X - 8}
+          y={MAIN_TOP_Y + 4 * PITCH + 9}
+          width={BOARD_W - 2 * BOARD_PAD_X + 16}
+          height={TRENCH_GAP - 18}
+          rx={3}
+          fill={trenchFill}
+          stroke={boardStroke}
+          strokeWidth={1}
+          data-bg="true"
+        />
+        <text
+          x={BOARD_W / 2}
+          y={MAIN_TOP_Y + 4 * PITCH + TRENCH_GAP / 2 + 3}
+          textAnchor="middle"
+          fontSize={8.5}
+          fontWeight={600}
+          fill={textSilk}
+          opacity={0.78}
+          fontFamily="JetBrains Mono, monospace"
+          className="pointer-events-none select-none"
+        >
+          VOLTBENCH 840-POINT SOLDERLESS BREADBOARD • CENTRAL IC ISOLATION CHANNEL
+        </text>
+
+        {/* Column Numbers (1..63) */}
+        {Array.from({ length: BREADBOARD_COLS }, (_, idx) => {
+          const col = idx + 1;
+          const x = BOARD_PAD_X + idx * PITCH;
+          const show = col === 1 || col % 5 === 0 || col === BREADBOARD_COLS;
+          if (!show) return null;
+          return (
+            <g key={`col-${col}`} className="pointer-events-none select-none">
+              <text x={x} y={MAIN_TOP_Y - 11} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                {col}
+              </text>
+              <text x={x} y={MAIN_BOT_Y + 4 * PITCH + 18} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                {col}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Row Letters (A..E, F..J) */}
+        {ROW_LETTERS.map((letter, rIdx) => {
+          const y = rIdx < 5 ? MAIN_TOP_Y + rIdx * PITCH + 3 : MAIN_BOT_Y + (rIdx - 5) * PITCH + 3;
+          return (
+            <g key={`row-${letter}`} className="pointer-events-none select-none">
+              <text x={28} y={y} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                {letter.toUpperCase()}
+              </text>
+              <text x={BOARD_W - 28} y={y} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={textSilk} fontFamily="JetBrains Mono, monospace">
+                {letter.toUpperCase()}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Power Rail Holes */}
+        {(['top+', 'top-', 'bot+', 'bot-'] as const).map((rail) =>
+          RAIL_COLS.map((col) => {
+            const hId = makeRailHoleId(rail, col);
+            const { x, y } = holeToXY(hId);
+            return (
+              <rect
+                key={hId}
+                x={x - 3.6}
+                y={y - 3.6}
+                width={7.2}
+                height={7.2}
+                rx={1.4}
+                fill={holeFill}
+                stroke={boardStroke}
+                strokeWidth={0.7}
+                className="cursor-pointer"
+                onMouseEnter={() => onHoleEnter(hId)}
+                onMouseLeave={onHoleLeave}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onHoleClick(hId);
+                }}
+              />
+            );
+          })
+        )}
+
+        {/* Main 63x10 Terminal Strip Holes */}
+        {Array.from({ length: BREADBOARD_COLS }, (_, cIdx) => {
+          const col = cIdx + 1;
+          return ROW_LETTERS.map((_, rIdx) => {
+            const hId = makeMainHoleId(col, rIdx);
+            const { x, y } = holeToXY(hId);
+            return (
+              <rect
+                key={hId}
+                x={x - 3.8}
+                y={y - 3.8}
+                width={7.6}
+                height={7.6}
+                rx={1.4}
+                fill={holeFill}
+                stroke={boardStroke}
+                strokeWidth={0.7}
+                className="cursor-pointer"
+                onMouseEnter={() => onHoleEnter(hId)}
+                onMouseLeave={onHoleLeave}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onHoleClick(hId);
+                }}
+              />
+            );
+          });
+        })}
+      </g>
+    );
+  }
+);
+
 export const BreadboardCanvas: React.FC = () => {
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const {
     components,
     wires,
@@ -111,6 +274,7 @@ export const BreadboardCanvas: React.FC = () => {
     scope,
     simulation,
     theme,
+    activeFaultSession,
     setActiveTool,
     setWireColor,
     setHoveredHole,
@@ -118,6 +282,7 @@ export const BreadboardCanvas: React.FC = () => {
     selectComponent,
     selectWire,
     addComponent,
+    beginComponentDrag,
     moveComponent,
     rotateComponent,
     removeComponent,
@@ -134,6 +299,8 @@ export const BreadboardCanvas: React.FC = () => {
   const panStart = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
   const [draggingCompId, setDraggingCompId] = useState<string | null>(null);
   const [cursorSvg, setCursorSvg] = useState<{ x: number; y: number } | null>(null);
+
+  const hideFaultDetails = Boolean(activeFaultSession && !activeFaultSession.submitted);
 
   const isDark =
     theme === 'dark' ||
@@ -153,7 +320,7 @@ export const BreadboardCanvas: React.FC = () => {
     return new Set(conn.getConnectedHoles(hoveredHole, allKnown));
   }, [hoveredHole, conn]);
 
-  const clientToSvgCoords = (clientX: number, clientY: number) => {
+  const clientToSvgCoords = useCallback((clientX: number, clientY: number) => {
     const svg = svgRef.current;
     if (!svg) return { x: 0, y: 0 };
     const pt = svg.createSVGPoint();
@@ -163,16 +330,41 @@ export const BreadboardCanvas: React.FC = () => {
     if (!ctm) return { x: 0, y: 0 };
     const local = pt.matrixTransform(ctm.inverse());
     return { x: local.x, y: local.y };
-  };
+  }, []);
 
-  const handleWheel = (e: React.WheelEvent) => {
-    e.preventDefault();
-    const factor = e.deltaY < 0 ? 1.1 : 0.91;
-    setZoom((z) => Math.max(0.55, Math.min(2.6, Number((z * factor).toFixed(2)))));
-  };
+  // Non-passive wheel zoom handler to avoid passive listener warnings
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.09 : 0.92;
+      setZoom((z) => Math.max(0.55, Math.min(2.6, Number((z * factor).toFixed(2)))));
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, []);
 
-  const handlePointerDownCanvas = (e: React.PointerEvent) => {
+  // Track window pointer moves while drawing a rubber-band wire so leaving SVG temporarily never breaks wiring
+  useEffect(() => {
+    if (!pendingWireStart) {
+      setCursorSvg(null);
+      return;
+    }
+    const onWinMove = (e: PointerEvent) => {
+      setCursorSvg(clientToSvgCoords(e.clientX, e.clientY));
+    };
+    window.addEventListener('pointermove', onWinMove);
+    return () => window.removeEventListener('pointermove', onWinMove);
+  }, [pendingWireStart, clientToSvgCoords]);
+
+  const handleHoleEnter = useCallback((hole: HoleId) => setHoveredHole(hole), [setHoveredHole]);
+  const handleHoleLeave = useCallback(() => setHoveredHole(null), [setHoveredHole]);
+  const handleHoleClickCb = useCallback((hole: HoleId) => handleHoleClick(hole), [handleHoleClick]);
+
+  const handlePointerDownCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
+      e.currentTarget.setPointerCapture(e.pointerId);
       setIsPanning(true);
       panStart.current = { x: e.clientX, y: e.clientY, panX: pan.x, panY: pan.y };
       return;
@@ -184,7 +376,7 @@ export const BreadboardCanvas: React.FC = () => {
     }
   };
 
-  const handlePointerMoveCanvas = (e: React.PointerEvent) => {
+  const handlePointerMoveCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
     if (isPanning) {
       setPan({
         x: panStart.current.panX + (e.clientX - panStart.current.x),
@@ -192,17 +384,21 @@ export const BreadboardCanvas: React.FC = () => {
       });
       return;
     }
-    const coords = clientToSvgCoords(e.clientX, e.clientY);
-    if (pendingWireStart) {
-      setCursorSvg(coords);
-    }
     if (draggingCompId) {
+      const coords = clientToSvgCoords(e.clientX, e.clientY);
       const { col, row } = xyToNearestMainHole(coords.x, coords.y);
-      moveComponent(draggingCompId, col, row);
+      moveComponent(draggingCompId, col, row, true);
     }
   };
 
-  const handlePointerUpCanvas = () => {
+  const handlePointerUpOrCancelCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      try {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore if already released
+      }
+    }
     setIsPanning(false);
     setDraggingCompId(null);
   };
@@ -213,8 +409,11 @@ export const BreadboardCanvas: React.FC = () => {
     if (!compType || !(compType in COMPONENT_LIBRARY)) return;
     const coords = clientToSvgCoords(e.clientX, e.clientY);
     const { col, row } = xyToNearestMainHole(coords.x, coords.y);
-    addComponent(compType as keyof typeof COMPONENT_LIBRARY, col, row);
-    pushToast('info', `Placed ${COMPONENT_LIBRARY[compType as keyof typeof COMPONENT_LIBRARY].shortName} at ${ROW_LETTERS[row].toUpperCase()}${col}`);
+    addComponent(compType as keyof typeof COMPONENT_LIBRARY, col, row, false);
+    pushToast(
+      'info',
+      `Placed ${COMPONENT_LIBRARY[compType as keyof typeof COMPONENT_LIBRARY].shortName} at ${ROW_LETTERS[row].toUpperCase()}${col}`
+    );
   };
 
   const exportSvgImage = () => {
@@ -261,10 +460,13 @@ export const BreadboardCanvas: React.FC = () => {
         key={comp.id}
         className="cursor-grab active:cursor-grabbing"
         onPointerDown={(e) => {
+          if (e.button !== 0 || e.shiftKey) return;
           e.stopPropagation();
           if (activeTool === 'select') {
             selectComponent(comp.id);
+            beginComponentDrag();
             setDraggingCompId(comp.id);
+            svgRef.current?.setPointerCapture?.(e.pointerId);
           }
         }}
         onDoubleClick={(e) => {
@@ -288,9 +490,9 @@ export const BreadboardCanvas: React.FC = () => {
             width={Math.max(24, maxX - minX + 20)}
             height={Math.max(24, maxY - minY + 24)}
             rx={5}
-            fill="rgba(20, 184, 166, 0.12)"
+            fill="rgba(20, 184, 166, 0.13)"
             stroke="#14b8a6"
-            strokeWidth={1.5}
+            strokeWidth={1.6}
             strokeDasharray="4 2"
           />
         )}
@@ -304,10 +506,10 @@ export const BreadboardCanvas: React.FC = () => {
                 y1={p.y}
                 x2={cx}
                 y2={cy}
-                stroke={isDark ? '#94a3b8' : '#64748b'}
+                stroke={isDark ? '#94a3b8' : '#475569'}
                 strokeWidth={2}
               />
-              <circle cx={p.x} cy={p.y} r={3.2} fill="#cbd5e1" stroke="#334155" strokeWidth={0.8} />
+              <circle cx={p.x} cy={p.y} r={3.3} fill="#cbd5e1" stroke="#334155" strokeWidth={0.9} />
             </g>
           ))}
 
@@ -395,7 +597,6 @@ export const BreadboardCanvas: React.FC = () => {
               stroke="#64748b"
               strokeWidth={1}
             />
-            {/* Cathode polarity band */}
             <rect
               x={8}
               y={-6}
@@ -421,11 +622,7 @@ export const BreadboardCanvas: React.FC = () => {
           return (
             <g transform={`translate(${cx}, ${cy})`}>
               {bright > 0.05 && (
-                <circle
-                  r={14 + bright * 8}
-                  fill={ledHex}
-                  opacity={0.18 + bright * 0.35}
-                />
+                <circle r={14 + bright * 8} fill={ledHex} opacity={0.18 + bright * 0.35} />
               )}
               <circle
                 r={9.5}
@@ -468,7 +665,6 @@ export const BreadboardCanvas: React.FC = () => {
 
         {def.isDip && (
           <g>
-            {/* DIP-8 / myRIO package straddling central IC trench */}
             <rect
               x={minX - 6}
               y={minY + 3}
@@ -479,11 +675,7 @@ export const BreadboardCanvas: React.FC = () => {
               stroke={comp.type === 'myrio' ? '#14b8a6' : '#64748b'}
               strokeWidth={1.4}
             />
-            {/* Pin 1 orientation notch on left */}
-            <path
-              d={`M ${minX - 6} ${cy - 6} A 6 6 0 0 1 ${minX - 6} ${cy + 6}`}
-              fill="#334155"
-            />
+            <path d={`M ${minX - 6} ${cy - 6} A 6 6 0 0 1 ${minX - 6} ${cy + 6}`} fill="#334155" />
             <circle cx={minX + 1} cy={maxY - 9} r={2} fill="#94a3b8" />
             <text
               x={cx}
@@ -497,18 +689,17 @@ export const BreadboardCanvas: React.FC = () => {
               {comp.props.partNumber ?? def.shortName}
             </text>
             {pinCoords.map((p) => (
-              <g key={p.pid}>
-                <rect
-                  x={p.x - 2.5}
-                  y={p.y - 2.5}
-                  width={5}
-                  height={5}
-                  rx={1}
-                  fill="#cbd5e1"
-                  stroke="#475569"
-                  strokeWidth={0.7}
-                />
-              </g>
+              <rect
+                key={p.pid}
+                x={p.x - 2.5}
+                y={p.y - 2.5}
+                width={5}
+                height={5}
+                rx={1}
+                fill="#cbd5e1"
+                stroke="#475569"
+                strokeWidth={0.7}
+              />
             ))}
           </g>
         )}
@@ -598,7 +789,7 @@ export const BreadboardCanvas: React.FC = () => {
           className="pointer-events-none select-none"
         >
           {comp.label}
-          {comp.type === 'resistor' || comp.type === 'variable_resistor'
+          {!hideFaultDetails && (comp.type === 'resistor' || comp.type === 'variable_resistor')
             ? ` ${formatResistance(comp.props.resistance ?? 1000)}`
             : comp.type === 'capacitor_ceramic' || comp.type === 'capacitor_electrolytic'
               ? ` ${formatCapacitance(comp.props.capacitance ?? 1e-6)}`
@@ -606,16 +797,33 @@ export const BreadboardCanvas: React.FC = () => {
                 ? ` ${formatInductance(comp.props.inductance ?? 10e-3)}`
                 : ''}
         </text>
+        {/* Pin labels when selected */}
+        {isSelected && !def.isDip && pinCoords.length <= 3 &&
+          pinCoords.map((p) => (
+            <text
+              key={`pl-${p.pid}`}
+              x={p.x}
+              y={p.y + 13}
+              textAnchor="middle"
+              fontSize={6.8}
+              fontWeight={700}
+              fill={isDark ? '#2dd4bf' : '#0f766e'}
+              fontFamily="JetBrains Mono, monospace"
+              className="pointer-events-none select-none"
+            >
+              {p.pid.toUpperCase()}
+            </text>
+          ))}
       </g>
     );
   };
 
   // Render probe markers
-  const renderProbe = (hole: HoleId | null, label: string, color: string) => {
+  const renderProbe = (hole: HoleId | null, label: string, color: string, dimmed = false) => {
     if (!hole) return null;
     const { x, y } = holeToXY(hole);
     return (
-      <g key={label} className="pointer-events-none">
+      <g key={label} className="pointer-events-none" opacity={dimmed ? 0.5 : 1}>
         <circle cx={x} cy={y} r={6} fill={color} fillOpacity={0.25} stroke={color} strokeWidth={1.8} />
         <line x1={x} y1={y - 6} x2={x + 12} y2={y - 22} stroke={color} strokeWidth={2.5} strokeLinecap="round" />
         <rect x={x + 8} y={y - 34} width={34} height={15} rx={3} fill={color} />
@@ -634,11 +842,24 @@ export const BreadboardCanvas: React.FC = () => {
     );
   };
 
-  const boardBg = isDark ? '#161b24' : '#f3f0e7';
-  const boardStroke = isDark ? '#2a3342' : '#d5cfc0';
-  const holeFill = isDark ? '#0b0e14' : '#3a3832';
-  const trenchFill = isDark ? '#0e1219' : '#e5e0d3';
-  const textSilk = isDark ? '#64748b' : '#78716c';
+  // Visual strip continuity bar for hovered hole
+  const hoveredStripLine = useMemo(() => {
+    if (!hoveredHole) return null;
+    const main = parseMainHoleId(hoveredHole);
+    if (main) {
+      const startRow = main.row < 5 ? 0 : 5;
+      const pTop = holeToXY(makeMainHoleId(main.col, startRow));
+      const pBot = holeToXY(makeMainHoleId(main.col, startRow + 4));
+      return { x1: pTop.x, y1: pTop.y, x2: pBot.x, y2: pBot.y };
+    }
+    const rail = parseRailHoleId(hoveredHole);
+    if (rail) {
+      const pLeft = holeToXY(makeRailHoleId(rail.rail, RAIL_COLS[0]));
+      const pRight = holeToXY(makeRailHoleId(rail.rail, RAIL_COLS[RAIL_COLS.length - 1]));
+      return { x1: pLeft.x, y1: pLeft.y, x2: pRight.x, y2: pRight.y };
+    }
+    return null;
+  }, [hoveredHole]);
 
   return (
     <div className="relative flex h-full w-full flex-col overflow-hidden bg-bench-bg">
@@ -647,6 +868,7 @@ export const BreadboardCanvas: React.FC = () => {
         <div className="flex items-center gap-1">
           <button
             onClick={() => setActiveTool('select')}
+            aria-pressed={activeTool === 'select'}
             className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium transition-colors ${
               activeTool === 'select'
                 ? 'bg-bench-accent text-white'
@@ -659,6 +881,7 @@ export const BreadboardCanvas: React.FC = () => {
           </button>
           <button
             onClick={() => setActiveTool('wire')}
+            aria-pressed={activeTool === 'wire'}
             className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium transition-colors ${
               activeTool === 'wire'
                 ? 'bg-bench-accent text-white'
@@ -681,6 +904,7 @@ export const BreadboardCanvas: React.FC = () => {
                 }}
                 title={wc.name}
                 aria-label={`Wire colour ${wc.name}`}
+                aria-pressed={wireColor === wc.hex}
                 className={`h-4 w-4 rounded-full border transition-transform ${
                   wireColor === wc.hex
                     ? 'scale-110 ring-2 ring-bench-accent ring-offset-1 ring-offset-bench-surface'
@@ -702,7 +926,7 @@ export const BreadboardCanvas: React.FC = () => {
                 title="Rotate 90° (R)"
               >
                 <RotateCw className="h-3.5 w-3.5" />
-                Rotate
+                <span className="hidden sm:inline">Rotate</span>
               </button>
               <button
                 onClick={() => removeComponent(selectedComponentId)}
@@ -710,7 +934,7 @@ export const BreadboardCanvas: React.FC = () => {
                 title="Delete Component (Del)"
               >
                 <Trash2 className="h-3.5 w-3.5" />
-                Delete
+                <span className="hidden sm:inline">Delete</span>
               </button>
             </>
           )}
@@ -726,6 +950,7 @@ export const BreadboardCanvas: React.FC = () => {
 
           <button
             onClick={() => setShowVoltageOverlay(!showVoltageOverlay)}
+            aria-pressed={showVoltageOverlay}
             className={`flex items-center gap-1 rounded-sharp border px-2 py-1 transition-colors ${
               showVoltageOverlay
                 ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
@@ -734,7 +959,7 @@ export const BreadboardCanvas: React.FC = () => {
             title="Show simulated node voltages on breadboard"
           >
             <Zap className="h-3.5 w-3.5" />
-            Voltages
+            <span className="hidden sm:inline">Voltages</span>
           </button>
 
           <div className="flex items-center rounded-sharp border border-bench-border bg-bench-panel">
@@ -762,7 +987,7 @@ export const BreadboardCanvas: React.FC = () => {
               }}
               className="border-l border-bench-border p-1 text-bench-muted hover:text-bench-ink"
               title="Reset zoom & pan"
-              aria-label="Fit to screen"
+              aria-label="Fit breadboard to screen"
             >
               <Maximize2 className="h-3.5 w-3.5" />
             </button>
@@ -772,6 +997,7 @@ export const BreadboardCanvas: React.FC = () => {
             onClick={exportSvgImage}
             className="flex items-center gap-1 rounded-sharp border border-bench-border px-2 py-1 text-bench-muted hover:bg-bench-elevated hover:text-bench-ink"
             title="Export breadboard circuit SVG"
+            aria-label="Export breadboard SVG"
           >
             <Download className="h-3.5 w-3.5" />
           </button>
@@ -802,25 +1028,25 @@ export const BreadboardCanvas: React.FC = () => {
 
       {/* Main Interactive SVG Breadboard Viewport */}
       <div
+        ref={viewportRef}
         className="relative flex flex-1 items-center justify-center overflow-hidden select-none"
-        onWheel={handleWheel}
         onDragOver={(e) => e.preventDefault()}
         onDrop={handleDrop}
       >
         <svg
           ref={svgRef}
           viewBox={`0 0 ${BOARD_W} ${BOARD_H}`}
-          className="h-full w-full"
+          className="h-full w-full touch-none"
           style={{
             transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
             transformOrigin: 'center center',
           }}
           onPointerDown={handlePointerDownCanvas}
           onPointerMove={handlePointerMoveCanvas}
-          onPointerUp={handlePointerUpCanvas}
-          onPointerLeave={handlePointerUpCanvas}
+          onPointerUp={handlePointerUpOrCancelCanvas}
+          onPointerCancel={handlePointerUpOrCancelCanvas}
         >
-          {/* Subtle workspace dot grid */}
+          {/* Subtle workspace click target */}
           <rect
             x={-200}
             y={-200}
@@ -830,156 +1056,58 @@ export const BreadboardCanvas: React.FC = () => {
             data-bg="true"
           />
 
-          {/* 840-Point Breadboard Outer Chassis */}
-          <rect
-            x={10}
-            y={10}
-            width={BOARD_W - 20}
-            height={BOARD_H - 20}
-            rx={10}
-            fill={boardBg}
-            stroke={boardStroke}
-            strokeWidth={2}
-            data-bg="true"
+          <StaticBreadboardGrid
+            isDark={isDark}
+            onHoleEnter={handleHoleEnter}
+            onHoleLeave={handleHoleLeave}
+            onHoleClick={handleHoleClickCb}
           />
 
-          {/* Top Power Rail Stripes (+ Red, - Blue) */}
-          <line x1={BOARD_PAD_X} y1={RAIL_TOP_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
-          <line x1={BOARD_PAD_X} y1={RAIL_TOP_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
-          <text x={28} y={RAIL_TOP_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
-          <text x={28} y={RAIL_TOP_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
-
-          {/* Bottom Power Rail Stripes */}
-          <line x1={BOARD_PAD_X} y1={RAIL_BOT_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
-          <line x1={BOARD_PAD_X} y1={RAIL_BOT_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
-          <text x={28} y={RAIL_BOT_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
-          <text x={28} y={RAIL_BOT_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
-
-          {/* Central DIP IC Isolation Trench */}
-          <rect
-            x={BOARD_PAD_X - 8}
-            y={MAIN_TOP_Y + 4 * PITCH + 9}
-            width={BOARD_W - 2 * BOARD_PAD_X + 16}
-            height={TRENCH_GAP - 18}
-            rx={3}
-            fill={trenchFill}
-            stroke={boardStroke}
-            strokeWidth={1}
-          />
-          <text
-            x={BOARD_W / 2}
-            y={MAIN_TOP_Y + 4 * PITCH + TRENCH_GAP / 2 + 3}
-            textAnchor="middle"
-            fontSize={8.5}
-            fontWeight={600}
-            fill={textSilk}
-            opacity={0.75}
-            fontFamily="JetBrains Mono, monospace"
-          >
-            VOLTBENCH 840-POINT SOLDERLESS BREADBOARD • CENTRAL IC ISOLATION CHANNEL
-          </text>
-
-          {/* Column Numbers (1..63) */}
-          {Array.from({ length: BREADBOARD_COLS }, (_, idx) => {
-            const col = idx + 1;
-            const x = BOARD_PAD_X + idx * PITCH;
-            const show = col === 1 || col % 5 === 0 || col === BREADBOARD_COLS;
-            if (!show) return null;
-            return (
-              <g key={`col-${col}`}>
-                <text x={x} y={MAIN_TOP_Y - 11} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={textSilk} fontFamily="JetBrains Mono, monospace">
-                  {col}
-                </text>
-                <text x={x} y={MAIN_BOT_Y + 4 * PITCH + 18} textAnchor="middle" fontSize={8.5} fontWeight={600} fill={textSilk} fontFamily="JetBrains Mono, monospace">
-                  {col}
-                </text>
-              </g>
-            );
-          })}
-
-          {/* Row Letters (A..E, F..J) */}
-          {ROW_LETTERS.map((letter, rIdx) => {
-            const y = rIdx < 5 ? MAIN_TOP_Y + rIdx * PITCH + 3 : MAIN_BOT_Y + (rIdx - 5) * PITCH + 3;
-            return (
-              <g key={`row-${letter}`}>
-                <text x={28} y={y} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={textSilk} fontFamily="JetBrains Mono, monospace">
-                  {letter.toUpperCase()}
-                </text>
-                <text x={BOARD_W - 28} y={y} textAnchor="middle" fontSize={9.5} fontWeight={700} fill={textSilk} fontFamily="JetBrains Mono, monospace">
-                  {letter.toUpperCase()}
-                </text>
-              </g>
-            );
-          })}
-
-          {/* Power Rail Holes */}
-          {(['top+', 'top-', 'bot+', 'bot-'] as const).map((rail) =>
-            RAIL_COLS.map((col) => {
-              const hId = makeRailHoleId(rail, col);
-              const { x, y } = holeToXY(hId);
-              const isHi = highlightedHoles.has(hId);
-              const isPending = pendingWireStart === hId;
-              return (
-                <g
-                  key={hId}
-                  className="cursor-pointer"
-                  onMouseEnter={() => setHoveredHole(hId)}
-                  onMouseLeave={() => setHoveredHole(null)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleHoleClick(hId);
-                  }}
-                >
-                  {isHi && <circle cx={x} cy={y} r={6} fill="#14b8a6" opacity={0.28} />}
-                  <rect
-                    x={x - 3.2}
-                    y={y - 3.2}
-                    width={6.4}
-                    height={6.4}
-                    rx={1.2}
-                    fill={isPending ? '#f59e0b' : holeFill}
-                    stroke={isHi ? '#14b8a6' : boardStroke}
-                    strokeWidth={isHi ? 1.2 : 0.6}
-                  />
-                </g>
-              );
-            })
+          {/* Electrical strip continuity bar + connected node hole highlights */}
+          {hoveredStripLine && (
+            <line
+              x1={hoveredStripLine.x1}
+              y1={hoveredStripLine.y1}
+              x2={hoveredStripLine.x2}
+              y2={hoveredStripLine.y2}
+              stroke="#14b8a6"
+              strokeWidth={10}
+              strokeLinecap="round"
+              opacity={0.18}
+              className="pointer-events-none"
+            />
           )}
-
-          {/* Main 63x10 Terminal Strip Holes */}
-          {Array.from({ length: BREADBOARD_COLS }, (_, cIdx) => {
-            const col = cIdx + 1;
-            return ROW_LETTERS.map((_, rIdx) => {
-              const hId = makeMainHoleId(col, rIdx);
-              const { x, y } = holeToXY(hId);
-              const isHi = highlightedHoles.has(hId);
-              const isPending = pendingWireStart === hId;
-              return (
-                <g
-                  key={hId}
-                  className="cursor-pointer"
-                  onMouseEnter={() => setHoveredHole(hId)}
-                  onMouseLeave={() => setHoveredHole(null)}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleHoleClick(hId);
-                  }}
-                >
-                  {isHi && <circle cx={x} cy={y} r={6.2} fill="#14b8a6" opacity={0.26} />}
-                  <rect
-                    x={x - 3.4}
-                    y={y - 3.4}
-                    width={6.8}
-                    height={6.8}
-                    rx={1.2}
-                    fill={isPending ? '#f59e0b' : holeFill}
-                    stroke={isHi ? '#14b8a6' : boardStroke}
-                    strokeWidth={isHi ? 1.3 : 0.6}
-                  />
-                </g>
-              );
-            });
+          {Array.from(highlightedHoles).map((hId) => {
+            const { x, y } = holeToXY(hId);
+            return (
+              <circle
+                key={`hi-${hId}`}
+                cx={x}
+                cy={y}
+                r={5.8}
+                fill="#14b8a6"
+                fillOpacity={0.25}
+                stroke="#14b8a6"
+                strokeWidth={1.3}
+                className="pointer-events-none"
+              />
+            );
           })}
+          {pendingWireStart && (() => {
+            const { x, y } = holeToXY(pendingWireStart);
+            return (
+              <circle
+                cx={x}
+                cy={y}
+                r={6.2}
+                fill="#f59e0b"
+                fillOpacity={0.35}
+                stroke="#f59e0b"
+                strokeWidth={1.8}
+                className="pointer-events-none"
+              />
+            );
+          })()}
 
           {/* Jumper Wires */}
           {wires.map((w) => {
@@ -1000,6 +1128,7 @@ export const BreadboardCanvas: React.FC = () => {
               (iWire < 0 && currentFlowMode === 'electron')
                 ? 'animate-current-fwd'
                 : 'animate-current-rev';
+            const needsContrastCasing = w.color === '#e2e8f0' || (!isDark && w.color === '#eab308');
 
             return (
               <g
@@ -1010,11 +1139,15 @@ export const BreadboardCanvas: React.FC = () => {
                   selectWire(w.id);
                 }}
               >
-                {/* Invisible hit target */}
-                <path d={dPath} fill="none" stroke="transparent" strokeWidth={11} />
-                {/* Shadow */}
-                <path d={dPath} fill="none" stroke="rgba(0,0,0,0.28)" strokeWidth={4.5} strokeLinecap="round" transform="translate(0, 2)" />
-                {/* Wire insulation */}
+                <path d={dPath} fill="none" stroke="transparent" strokeWidth={12} />
+                <path
+                  d={dPath}
+                  fill="none"
+                  stroke={needsContrastCasing ? 'rgba(15,23,42,0.55)' : 'rgba(0,0,0,0.28)'}
+                  strokeWidth={needsContrastCasing ? 5.2 : 4.5}
+                  strokeLinecap="round"
+                  transform={needsContrastCasing ? undefined : 'translate(0, 2)'}
+                />
                 <path
                   d={dPath}
                   fill="none"
@@ -1023,9 +1156,8 @@ export const BreadboardCanvas: React.FC = () => {
                   strokeLinecap="round"
                 />
                 {isSel && (
-                  <path d={dPath} fill="none" stroke="#14b8a6" strokeWidth={6} strokeOpacity={0.35} strokeLinecap="round" />
+                  <path d={dPath} fill="none" stroke="#14b8a6" strokeWidth={6.5} strokeOpacity={0.35} strokeLinecap="round" />
                 )}
-                {/* Animated current flow indicator (Conventional = amber, Electron = cyan) */}
                 {hasFlow && (
                   <path
                     d={dPath}
@@ -1037,7 +1169,6 @@ export const BreadboardCanvas: React.FC = () => {
                     className={flowClass}
                   />
                 )}
-                {/* Soldered/inserted wire tips */}
                 <circle cx={p1.x} cy={p1.y} r={3} fill={w.color} stroke="#0f172a" strokeWidth={0.8} />
                 <circle cx={p2.x} cy={p2.y} r={3} fill={w.color} stroke="#0f172a" strokeWidth={0.8} />
               </g>
@@ -1076,7 +1207,7 @@ export const BreadboardCanvas: React.FC = () => {
               const v = simulation.nodeVoltages[conn.getNodeForHole(firstHole)] ?? 0;
               return (
                 <g key={`v-${comp.id}`} className="pointer-events-none">
-                  <rect x={x - 18} y={y + 8} width={36} height={13} rx={2} fill="#0f172a" fillOpacity={0.85} />
+                  <rect x={x - 18} y={y + 8} width={36} height={13} rx={2} fill="#0f172a" fillOpacity={0.88} />
                   <text
                     x={x}
                     y={y + 17.5}
@@ -1094,12 +1225,12 @@ export const BreadboardCanvas: React.FC = () => {
           {/* Virtual Instrument Probes */}
           {renderProbe(dmm.redProbe, 'DMM+', '#ef4444')}
           {renderProbe(dmm.blackProbe, 'DMM−', '#334155')}
-          {scope.enabled && renderProbe(scope.ch1Probe, 'CH1', '#14b8a6')}
-          {scope.enabled && renderProbe(scope.ch2Probe, 'CH2', '#f59e0b')}
+          {renderProbe(scope.ch1Probe, 'CH1', '#0d9488', !scope.enabled)}
+          {renderProbe(scope.ch2Probe, 'CH2', '#d97706', !scope.enabled)}
         </svg>
 
         {/* Bottom-left live hole telemetry badge */}
-        <div className="pointer-events-none absolute bottom-2 left-3 flex items-center gap-3 rounded-sharp border border-bench-border bg-bench-surface/95 px-2.5 py-1 font-mono text-[11px] tabular-nums text-bench-muted">
+        <div className="pointer-events-none absolute bottom-2 left-3 flex items-center gap-3 rounded-sharp border border-bench-border bg-bench-surface/95 px-2.5 py-1 font-mono text-[11px] tabular-nums text-bench-muted shadow-sm">
           <span>
             Hole:{' '}
             <strong className="text-bench-ink">
@@ -1124,8 +1255,8 @@ export const BreadboardCanvas: React.FC = () => {
               </span>
             </>
           )}
-          <span className="hidden text-bench-border-strong sm:inline">|</span>
-          <span className="hidden sm:inline">
+          <span className="hidden text-bench-border-strong lg:inline">|</span>
+          <span className="hidden lg:inline">
             Shift+Drag: Pan • Wheel: Zoom • Double-Click: Rotate/Toggle
           </span>
         </div>

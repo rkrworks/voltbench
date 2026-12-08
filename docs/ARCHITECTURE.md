@@ -1,4 +1,4 @@
-# VoltBench Architecture
+# VoltBench Architecture (`v2.0.0`)
 
 ## Directory Structure
 
@@ -12,35 +12,51 @@ voltbench/
 │   └── favicon.svg
 └── src/
     ├── engine/
-    │   ├── types.ts            # Domain types for breadboard, MNA solver, experiments
-    │   ├── breadboard.ts       # 840-point topology & Union-Find netlist builder
+    │   ├── types.ts            # Domain types: breadboard, faults, MNA solver, 5 features
+    │   ├── breadboard.ts       # 840-point Union-Find netlist, pin rotation & edge clamping
     │   ├── colorCode.ts        # EIA 4-band resistor & 3-digit cap/inductor codecs
-    │   ├── solver.ts           # MNA + damped Newton-Raphson + Backward Euler solver
+    │   ├── solver.ts           # MNA + damped Newton-Raphson + Backward Euler + DMM/CRO
     │   ├── verifier.ts         # Smart circuit verification & 6 graded challenges
-    │   └── solver.test.ts      # 14 unit & integration tests across all 13 labs
+    │   ├── notebook.ts         # Feature 1: Lab notebook aggregation & derived formulas
+    │   ├── faultLab.ts         # Feature 2: 11 fault scenarios, preset builder & grading
+    │   ├── explorer.ts         # Feature 3: 11 live MNA component sweep engines
+    │   ├── versioning.ts       # Feature 4: Snapshot diffing + JSON circuit backup/restore
+    │   ├── progress.ts         # Feature 5: Streaks, weak areas & Practical Exam simulator
+    │   ├── solver.test.ts      # 14 core electrical & 13-lab verification tests
+    │   └── features.test.ts    # 13 regression, store CRUD, DMM/pin, and Feature 1–5 tests
     ├── data/
     │   ├── components.ts       # 32 electronic components with pinouts & CBIT parts
-    │   └── experiments.ts      # Complete 13-experiment CBIT R-26 database
+    │   ├── experiments.ts      # Complete 13-experiment CBIT R-26 database + altPresets
+    │   └── quizzes.ts          # 39 post-experiment MCQs (3 per CBIT R-26 lab)
     ├── store/
-    │   └── labStore.ts         # Zustand state, undo/redo, live simulation, persistence
+    │   └── labStore.ts         # Zustand state, drag-coalesced undo/redo, persistence
+    ├── styles/
+    │   └── index.css           # Accessible light/dark tokens, print stylesheet, reduced-motion
     └── components/
         ├── layout/TopBar.tsx
         ├── breadboard/
-        │   ├── BreadboardCanvas.tsx   # Interactive 2D SVG 840-point breadboard
-        │   └── SchematicView.tsx      # Live netlist & branch telemetry view
+        │   ├── BreadboardCanvas.tsx   # Memoized 840-pt SVG breadboard w/ pointer capture
+        │   └── SchematicView.tsx      # Memoized netlist & branch telemetry view
         ├── three/
-        │   └── Breadboard3D.tsx       # Lazy-loaded Three.js 3D view (shared store)
+        │   └── Breadboard3D.tsx       # Lazy Three.js 3D view w/ disposal & theme sync
         ├── instruments/
-        │   └── InstrumentsPanel.tsx   # DMM, CRO (X-Y), DC PSU, FG, Virtual myRIO
+        │   └── InstrumentsPanel.tsx   # DMM (DCV/ACV/DCA/ACA/OHM), CRO, PSU, FG, myRIO
         ├── panels/
-        │   ├── LeftSidebar.tsx        # 13 Labs, Component Library, Practice/Saved
-        │   ├── RightSidebar.tsx       # Bench, Inspector, Lab Guide & Learn Mode
-        │   └── BottomPanel.tsx        # Observations, Auto-Sweep, Graph Plotter, Console
-        └── modals/CommandPalette.tsx  # Ctrl+K command palette
+        │   ├── LeftSidebar.tsx        # 13 Labs, Component Library, Practice & JSON I/O
+        │   ├── RightSidebar.tsx       # Bench, Inspector (fault-safe), Lab Guide & Exam submit
+        │   └── BottomPanel.tsx        # Editable Observations, Auto-Sweep, SVG Graph, Diagnostics
+        ├── features/
+        │   ├── LabNotebookView.tsx           # Feature 1 UI (print/PDF & CSV export)
+        │   ├── FaultLabView.tsx              # Feature 2 UI (scenario bank, hints, grader)
+        │   ├── CharacteristicExplorerView.tsx # Feature 3 UI (live sweeps + A/B overlay)
+        │   ├── ComparisonView.tsx            # Feature 4 UI (timeline, CRO & table diff)
+        │   └── ProgressDashboardView.tsx     # Feature 5 UI (mastery, quizzes, exams)
+        └── modals/CommandPalette.tsx         # Ctrl+K quick command & jump palette
 ```
 
-## Key Design Decisions
+## Key Architectural Principles
 
-1. **Single Source of Truth:** 2D SVG Breadboard, Schematic View, and 3D Three.js View all subscribe to `useLabStore`. Any edit in one view immediately updates the electrical netlist, MNA simulation, and all other views.
-2. **Performance & Code Splitting:** `Breadboard3D.tsx` and `three` (~121 kB gzipped) are lazy-loaded via `React.lazy` and split into a dedicated Vite chunk so initial 2D workspace loads stay fast (~66 kB gzipped main bundle) even on integrated-graphics student laptops.
-3. **Curriculum Separation:** Source-derived CBIT instructions (`aim`, `apparatus`, `procedure`, `formulas`, `precautions`, `errataNote`) are stored cleanly separate from optional `learnNotes` explanations inside `src/data/experiments.ts`.
+1. **Single Source of Truth:** 2D SVG Breadboard (`BreadboardCanvas`), Netlist Schematic (`SchematicView`), and 3D Three.js View (`Breadboard3D`) subscribe to `useLabStore` and share the identical breadboard component/wire array and `SimulationResult`.
+2. **Code-Split Feature Views & 3D Engine:** `Breadboard3D`, `three`, and all five feature modules (`LabNotebookView`, `FaultLabView`, `CharacteristicExplorerView`, `ComparisonView`, `ProgressDashboardView`) are loaded via `React.lazy` into dedicated Vite chunks so initial workspace loads remain lean (`~90 kB` gzipped core bundle + split chunks).
+3. **Drag-Coalesced History & Safe Storage:** `beginComponentDrag` snapshots undo history once per pointer gesture rather than pushing per-pixel mouse movements; `safeSaveJson` handles `localStorage` quota exceptions gracefully via user-visible warning toasts, backed by full JSON circuit export/import recovery (`serializeCircuitExport` / `parseImportedCircuitJson`).
+4. **Honest Fault Simulation & Educational Transparency:** During active Fault Lab sessions, Inspector controls and on-board badges mask injected `faultMode` values so students must diagnose faults electrically using DMM/CRO probes. All simulated telemetry is labeled `[SIMULATED]`.

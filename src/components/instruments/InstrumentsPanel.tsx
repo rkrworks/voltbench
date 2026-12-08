@@ -1,10 +1,14 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeftRight,
   Cpu,
   Gauge,
+  Pause,
+  Play,
   Power,
   Radio,
+  Sparkles,
   Volume2,
   Waves,
 } from 'lucide-react';
@@ -13,8 +17,10 @@ import { formatCurrent, formatFrequency } from '../../engine/colorCode';
 import { DmmMode, WaveformType } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
 
-const DMM_MODES: DmmMode[] = ['OFF', 'DCV', 'ACV', 'DCA', 'OHM', 'DIODE', 'CONT', 'CAP', 'IND'];
+const DMM_MODES: DmmMode[] = ['OFF', 'DCV', 'ACV', 'DCA', 'ACA', 'OHM', 'DIODE', 'CONT', 'CAP', 'IND'];
 const WAVEFORMS: WaveformType[] = ['sine', 'square', 'triangle', 'ramp'];
+const TIME_DIVS_MS = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20];
+const VOLT_DIVS = [0.5, 1, 2, 5, 10];
 
 export const InstrumentsPanel: React.FC = () => {
   const {
@@ -35,7 +41,26 @@ export const InstrumentsPanel: React.FC = () => {
   } = useLabStore();
 
   const scopeCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const lastFrozenScope = useRef(simulation.scope);
   const hasMyRio = components.some((c) => c.type === 'myrio');
+  const [uartLog, setUartLog] = useState<{ time: string; msg: string; alert: boolean }[]>([]);
+
+  useEffect(() => {
+    if (!scope.paused) {
+      lastFrozenScope.current = simulation.scope;
+    }
+  }, [simulation.scope, scope.paused]);
+
+  // Append HC-05 UART packets when temperature/message updates in Exp 13
+  useEffect(() => {
+    if (!hasMyRio || myrio.mode !== 'temp_bt' || !psu.enabled) return;
+    const msg = `${simulation.myrio.btMessage} (${simulation.myrio.tempC.toFixed(1)} °C)`;
+    setUartLog((prev) => {
+      if (prev[0]?.msg === msg) return prev;
+      const now = new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      return [{ time: now, msg, alert: simulation.myrio.buzzerOn }, ...prev.slice(0, 9)];
+    });
+  }, [hasMyRio, myrio.mode, psu.enabled, simulation.myrio.btMessage, simulation.myrio.tempC, simulation.myrio.buzzerOn]);
 
   // Render live Dual-Trace CRO / X-Y Lissajous waveform on Canvas
   useEffect(() => {
@@ -67,7 +92,7 @@ export const InstrumentsPanel: React.FC = () => {
       ctx.stroke();
     }
     // Center crosshairs
-    ctx.strokeStyle = 'rgba(45, 212, 191, 0.32)';
+    ctx.strokeStyle = 'rgba(45, 212, 191, 0.34)';
     ctx.beginPath();
     ctx.moveTo(w / 2, 0);
     ctx.lineTo(w / 2, h);
@@ -76,14 +101,15 @@ export const InstrumentsPanel: React.FC = () => {
     ctx.stroke();
 
     if (!scope.enabled) {
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.55)';
+      ctx.fillStyle = 'rgba(148, 163, 184, 0.72)';
       ctx.font = '11px JetBrains Mono, monospace';
       ctx.textAlign = 'center';
       ctx.fillText('CRO STANDBY — TURN ON TO SAMPLE', w / 2, h / 2 - 4);
       return;
     }
 
-    const { ch1, ch2, ch1Vdc, ch2Vdc } = simulation.scope;
+    const activeData = scope.paused ? lastFrozenScope.current : simulation.scope;
+    const { ch1, ch2, ch1Vdc, ch2Vdc } = activeData;
     const pxPerDivY = h / 8;
 
     const mapY = (val: number, vPerDiv: number, coupling: 'DC' | 'AC' | 'GND', dc: number) => {
@@ -93,14 +119,13 @@ export const InstrumentsPanel: React.FC = () => {
     };
 
     if (scope.xyMode) {
-      // X-Y Lissajous Mode (CH1 = X, CH2 = Y)
       const pxPerDivX = w / 10;
       ctx.strokeStyle = '#2dd4bf';
       ctx.lineWidth = 2;
       ctx.beginPath();
       for (let i = 0; i < ch1.length; i++) {
-        const vx = scope.ch1Coupling === 'AC' ? ch1[i] - ch1Vdc : ch1[i];
-        const vy = scope.ch2Coupling === 'AC' ? ch2[i] - ch2Vdc : ch2[i];
+        const vx = scope.ch1Coupling === 'AC' ? ch1[i] - ch1Vdc : scope.ch1Coupling === 'GND' ? 0 : ch1[i];
+        const vy = scope.ch2Coupling === 'AC' ? ch2[i] - ch2Vdc : scope.ch2Coupling === 'GND' ? 0 : ch2[i];
         const x = w / 2 + (vx / Math.max(0.05, scope.ch1VoltsPerDiv)) * pxPerDivX;
         const y = h / 2 - (vy / Math.max(0.05, scope.ch2VoltsPerDiv)) * pxPerDivY;
         if (i === 0) ctx.moveTo(x, y);
@@ -108,7 +133,6 @@ export const InstrumentsPanel: React.FC = () => {
       }
       ctx.stroke();
     } else {
-      // Dual-Trace Time Domain
       if (scope.ch1Probe && ch1.length > 1) {
         ctx.strokeStyle = '#2dd4bf';
         ctx.lineWidth = 1.8;
@@ -136,6 +160,29 @@ export const InstrumentsPanel: React.FC = () => {
     }
   }, [scope, simulation.scope]);
 
+  const autoScaleScope = () => {
+    const { ch1Vpp, ch2Vpp, frequencyHz } = simulation.scope;
+    const pickVDiv = (vpp: number) => {
+      const target = Math.max(0.5, vpp / 5.5);
+      return VOLT_DIVS.find((v) => v >= target) ?? 10;
+    };
+    const nextTime =
+      frequencyHz > 0
+        ? TIME_DIVS_MS.find((t) => 10 * t >= (2000 / frequencyHz)) ?? 5
+        : scope.timePerDivMs;
+    updateScope({
+      enabled: true,
+      ch1VoltsPerDiv: pickVDiv(ch1Vpp),
+      ch2VoltsPerDiv: pickVDiv(ch2Vpp),
+      timePerDivMs: nextTime,
+    });
+  };
+
+  const rippleFactor =
+    Math.abs(simulation.scope.ch2Vdc) > 0.05
+      ? simulation.scope.ch2VacRms / Math.abs(simulation.scope.ch2Vdc)
+      : 0;
+
   return (
     <div className="space-y-3 p-3 text-xs">
       {/* 1. DIGITAL MULTIMETER (DMM) */}
@@ -145,16 +192,19 @@ export const InstrumentsPanel: React.FC = () => {
             <Gauge className="h-3.5 w-3.5 text-bench-accent" />
             Digital Multimeter
           </div>
-          <span className="font-mono text-[10px] uppercase text-bench-muted">
+          <span className="rounded-sharp bg-bench-elevated px-1.5 py-0.5 font-mono text-[10px] uppercase text-bench-ink">
             {dmm.mode}
           </span>
         </div>
 
         {/* Backlit LCD Display */}
         <div className="rounded-sharp border border-bench-border bg-[#0b1514] px-3 py-2 text-right font-mono tabular-nums">
-          <div className="text-[10px] text-teal-400/70">
-            {dmm.redProbe ? `+:${formatHoleLabel(dmm.redProbe)}` : '+:Unplugged'} •{' '}
-            {dmm.blackProbe ? `−:${formatHoleLabel(dmm.blackProbe)}` : '−:Unplugged'}
+          <div className="flex items-center justify-between text-[10px] text-teal-400/80">
+            <span>SIMULATED</span>
+            <span>
+              {dmm.redProbe ? `+:${formatHoleLabel(dmm.redProbe)}` : '+:Open'} •{' '}
+              {dmm.blackProbe ? `−:${formatHoleLabel(dmm.blackProbe)}` : '−:Open'}
+            </span>
           </div>
           <div className="mt-0.5 text-xl font-semibold tracking-tight text-teal-300">
             {simulation.dmm.display}
@@ -162,7 +212,7 @@ export const InstrumentsPanel: React.FC = () => {
         </div>
 
         {simulation.dmm.warning && (
-          <p className="mt-1.5 rounded-sharp bg-amber-500/10 px-2 py-1 text-[11px] text-bench-amber">
+          <p className="mt-1.5 rounded-sharp border border-amber-500/30 bg-amber-500/10 px-2 py-1 text-[11px] text-bench-amber">
             {simulation.dmm.warning}
           </p>
         )}
@@ -173,6 +223,7 @@ export const InstrumentsPanel: React.FC = () => {
             <button
               key={m}
               onClick={() => updateDmm({ mode: m })}
+              aria-pressed={dmm.mode === m}
               className={`rounded-sharp border py-1 font-mono text-[10px] font-medium transition-colors ${
                 dmm.mode === m
                   ? 'border-bench-accent bg-bench-accent text-white'
@@ -185,26 +236,37 @@ export const InstrumentsPanel: React.FC = () => {
         </div>
 
         {/* Probe placement buttons */}
-        <div className="mt-2 grid grid-cols-2 gap-1.5">
+        <div className="mt-2 flex gap-1.5">
           <button
             onClick={() => setActiveTool(activeTool === 'probe_red' ? 'select' : 'probe_red')}
-            className={`rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
+            aria-pressed={activeTool === 'probe_red'}
+            className={`flex-1 rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
               activeTool === 'probe_red'
-                ? 'border-red-500 bg-red-500 text-white'
-                : 'border-red-500/40 bg-red-500/10 text-red-400 hover:bg-red-500/20'
+                ? 'border-red-600 bg-red-600 text-white'
+                : 'border-red-500/40 bg-red-500/10 text-bench-danger hover:bg-red-500/20'
             }`}
           >
             Place Red (+)
           </button>
           <button
             onClick={() => setActiveTool(activeTool === 'probe_black' ? 'select' : 'probe_black')}
-            className={`rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
+            aria-pressed={activeTool === 'probe_black'}
+            className={`flex-1 rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
               activeTool === 'probe_black'
-                ? 'border-slate-500 bg-slate-600 text-white'
+                ? 'border-slate-600 bg-slate-700 text-white'
                 : 'border-bench-border bg-bench-surface text-bench-ink hover:bg-bench-elevated'
             }`}
           >
             Place Black (−)
+          </button>
+          <button
+            onClick={() => updateDmm({ redProbe: dmm.blackProbe, blackProbe: dmm.redProbe })}
+            disabled={!dmm.redProbe || !dmm.blackProbe}
+            className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-1 text-bench-muted hover:text-bench-ink disabled:opacity-40"
+            title="Swap Red and Black probes"
+            aria-label="Swap DMM probes"
+          >
+            <ArrowLeftRight className="h-3.5 w-3.5" />
           </button>
         </div>
       </section>
@@ -218,6 +280,7 @@ export const InstrumentsPanel: React.FC = () => {
           </div>
           <button
             onClick={() => updatePsu({ enabled: !psu.enabled })}
+            aria-pressed={psu.enabled}
             className={`rounded-sharp px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
               psu.enabled
                 ? 'bg-emerald-600 text-white'
@@ -229,7 +292,7 @@ export const InstrumentsPanel: React.FC = () => {
         </div>
 
         {/* Channel A */}
-        <div className="space-y-2">
+        <div className="space-y-2.5">
           <div>
             <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
               <span className="text-bench-muted">Ch A (Vs / VBB)</span>
@@ -237,15 +300,32 @@ export const InstrumentsPanel: React.FC = () => {
                 {psu.chAVoltage.toFixed(2)} V • {formatCurrent(simulation.psuACurrent)}
               </span>
             </div>
-            <input
-              type="range"
-              min={0}
-              max={30}
-              step={0.1}
-              value={psu.chAVoltage}
-              onChange={(e) => updatePsu({ chAVoltage: parseFloat(e.target.value) })}
-              className="mt-1 w-full accent-teal-500"
-            />
+            <div className="mt-1 flex items-center gap-1.5">
+              <button
+                onClick={() => updatePsu({ chAVoltage: Math.max(0, Number((psu.chAVoltage - 0.1).toFixed(2))) })}
+                className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent"
+                aria-label="Decrease Ch A by 0.1V"
+              >
+                −0.1
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={30}
+                step={0.1}
+                aria-label="Power Supply Channel A Voltage"
+                value={psu.chAVoltage}
+                onChange={(e) => updatePsu({ chAVoltage: parseFloat(e.target.value) })}
+                className="flex-1 accent-teal-600"
+              />
+              <button
+                onClick={() => updatePsu({ chAVoltage: Math.min(30, Number((psu.chAVoltage + 0.1).toFixed(2))) })}
+                className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent"
+                aria-label="Increase Ch A by 0.1V"
+              >
+                +0.1
+              </button>
+            </div>
           </div>
 
           {/* Channel B */}
@@ -256,21 +336,39 @@ export const InstrumentsPanel: React.FC = () => {
                 {psu.chBVoltage.toFixed(2)} V • {formatCurrent(simulation.psuBCurrent)}
               </span>
             </div>
-            <input
-              type="range"
-              min={0}
-              max={30}
-              step={0.1}
-              value={psu.chBVoltage}
-              onChange={(e) => updatePsu({ chBVoltage: parseFloat(e.target.value) })}
-              className="mt-1 w-full accent-teal-500"
-            />
+            <div className="mt-1 flex items-center gap-1.5">
+              <button
+                onClick={() => updatePsu({ chBVoltage: Math.max(0, Number((psu.chBVoltage - 0.1).toFixed(2))) })}
+                className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent"
+                aria-label="Decrease Ch B by 0.1V"
+              >
+                −0.1
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={30}
+                step={0.1}
+                aria-label="Power Supply Channel B Voltage"
+                value={psu.chBVoltage}
+                onChange={(e) => updatePsu({ chBVoltage: parseFloat(e.target.value) })}
+                className="flex-1 accent-teal-600"
+              />
+              <button
+                onClick={() => updatePsu({ chBVoltage: Math.min(30, Number((psu.chBVoltage + 0.1).toFixed(2))) })}
+                className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent"
+                aria-label="Increase Ch B by 0.1V"
+              >
+                +0.1
+              </button>
+            </div>
           </div>
 
           {/* ±15V Dual Rail & 9-0-9V Transformer Toggles */}
           <div className="grid grid-cols-2 gap-1.5 pt-1">
             <button
               onClick={() => updatePsu({ dualRailEnabled: !psu.dualRailEnabled })}
+              aria-pressed={psu.dualRailEnabled}
               className={`rounded-sharp border px-2 py-1 font-mono text-[10px] font-medium ${
                 psu.dualRailEnabled
                   ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
@@ -281,6 +379,7 @@ export const InstrumentsPanel: React.FC = () => {
             </button>
             <button
               onClick={() => updatePsu({ acTransformerEnabled: !psu.acTransformerEnabled })}
+              aria-pressed={psu.acTransformerEnabled}
               className={`rounded-sharp border px-2 py-1 font-mono text-[10px] font-medium ${
                 psu.acTransformerEnabled
                   ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
@@ -302,10 +401,31 @@ export const InstrumentsPanel: React.FC = () => {
           </div>
           <div className="flex items-center gap-1">
             <button
+              onClick={autoScaleScope}
+              className="rounded-sharp border border-bench-border px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:text-bench-ink"
+              title="Auto-scale V/div & Time/div"
+            >
+              <Sparkles className="inline h-2.5 w-2.5 mr-0.5" />
+              Auto
+            </button>
+            <button
+              onClick={() => updateScope({ paused: !scope.paused })}
+              className={`rounded-sharp border px-1.5 py-0.5 font-mono text-[10px] ${
+                scope.paused
+                  ? 'border-amber-500 bg-amber-500/15 text-bench-amber'
+                  : 'border-bench-border text-bench-muted hover:text-bench-ink'
+              }`}
+              title={scope.paused ? 'Resume waveform capture' : 'Hold/Freeze waveform'}
+              aria-label={scope.paused ? 'Resume CRO' : 'Hold CRO'}
+            >
+              {scope.paused ? <Play className="h-3 w-3" /> : <Pause className="h-3 w-3" />}
+            </button>
+            <button
               onClick={() => updateScope({ xyMode: !scope.xyMode })}
+              aria-pressed={scope.xyMode}
               className={`rounded-sharp border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                 scope.xyMode
-                  ? 'border-amber-500 bg-amber-500/15 text-amber-400'
+                  ? 'border-amber-500 bg-amber-500/15 text-bench-amber'
                   : 'border-bench-border text-bench-muted'
               }`}
             >
@@ -313,6 +433,7 @@ export const InstrumentsPanel: React.FC = () => {
             </button>
             <button
               onClick={() => updateScope({ enabled: !scope.enabled })}
+              aria-pressed={scope.enabled}
               className={`rounded-sharp px-2 py-0.5 font-mono text-[10px] font-semibold ${
                 scope.enabled ? 'bg-emerald-600 text-white' : 'bg-bench-elevated text-bench-muted'
               }`}
@@ -331,10 +452,10 @@ export const InstrumentsPanel: React.FC = () => {
 
         {/* Live CRO measurements */}
         <div className="mt-2 grid grid-cols-2 gap-1.5 rounded-sharp border border-bench-border bg-bench-surface p-1.5 font-mono text-[10px] tabular-nums">
-          <div className="text-teal-400">
+          <div className="text-bench-accent">
             CH1 Vpp: <strong>{simulation.scope.ch1Vpp.toFixed(2)}V</strong>
           </div>
-          <div className="text-amber-400">
+          <div className="text-bench-amber">
             CH2 Vpp: <strong>{simulation.scope.ch2Vpp.toFixed(2)}V</strong>
           </div>
           <div className="text-bench-muted">
@@ -347,20 +468,29 @@ export const InstrumentsPanel: React.FC = () => {
             Freq: <strong className="text-bench-ink">{formatFrequency(simulation.scope.frequencyHz)}</strong>
           </div>
           <div className="text-bench-muted">
-            Phase φ: <strong className="text-bench-accent">{simulation.scope.phaseShiftDeg.toFixed(1)}°</strong>
+            {rippleFactor > 0.001 && simulation.scope.phaseShiftDeg < 1 ? (
+              <>
+                Ripple r: <strong className="text-bench-accent">{rippleFactor.toFixed(3)}</strong>
+              </>
+            ) : (
+              <>
+                Phase φ: <strong className="text-bench-accent">{simulation.scope.phaseShiftDeg.toFixed(1)}°</strong>
+              </>
+            )}
           </div>
         </div>
 
-        {/* Volts/Div & Probes */}
-        <div className="mt-2 grid grid-cols-2 gap-1.5">
+        {/* Volts/Div, Time/Div & Coupling */}
+        <div className="mt-2 grid grid-cols-3 gap-1.5">
           <label className="flex flex-col gap-0.5 text-[10px] text-bench-muted">
             CH1 V/div
             <select
+              aria-label="CH1 Volts per division"
               value={scope.ch1VoltsPerDiv}
               onChange={(e) => updateScope({ ch1VoltsPerDiv: Number(e.target.value) })}
-              className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-1 font-mono text-[11px] text-bench-ink"
+              className="rounded-sharp border border-bench-border bg-bench-surface px-1 py-1 font-mono text-[10.5px] text-bench-ink"
             >
-              {[0.5, 1, 2, 5, 10].map((v) => (
+              {VOLT_DIVS.map((v) => (
                 <option key={v} value={v}>
                   {v} V/div
                 </option>
@@ -370,35 +500,88 @@ export const InstrumentsPanel: React.FC = () => {
           <label className="flex flex-col gap-0.5 text-[10px] text-bench-muted">
             CH2 V/div
             <select
+              aria-label="CH2 Volts per division"
               value={scope.ch2VoltsPerDiv}
               onChange={(e) => updateScope({ ch2VoltsPerDiv: Number(e.target.value) })}
-              className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-1 font-mono text-[11px] text-bench-ink"
+              className="rounded-sharp border border-bench-border bg-bench-surface px-1 py-1 font-mono text-[10.5px] text-bench-ink"
             >
-              {[0.5, 1, 2, 5, 10].map((v) => (
+              {VOLT_DIVS.map((v) => (
                 <option key={v} value={v}>
                   {v} V/div
                 </option>
               ))}
             </select>
           </label>
+          <label className="flex flex-col gap-0.5 text-[10px] text-bench-muted">
+            Time/div
+            <select
+              aria-label="Timebase ms per division"
+              value={scope.timePerDivMs}
+              onChange={(e) => updateScope({ timePerDivMs: Number(e.target.value) })}
+              className="rounded-sharp border border-bench-border bg-bench-surface px-1 py-1 font-mono text-[10.5px] text-bench-ink"
+            >
+              {TIME_DIVS_MS.map((t) => (
+                <option key={t} value={t}>
+                  {t} ms
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
+
+        {/* Coupling + Probe placement */}
+        <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+          <div className="flex gap-1">
+            {(['DC', 'AC', 'GND'] as const).map((c) => (
+              <button
+                key={`c1-${c}`}
+                onClick={() => updateScope({ ch1Coupling: c })}
+                className={`flex-1 rounded-sharp border py-0.5 font-mono text-[9.5px] ${
+                  scope.ch1Coupling === c
+                    ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+                    : 'border-bench-border bg-bench-surface text-bench-muted'
+                }`}
+              >
+                1:{c}
+              </button>
+            ))}
+          </div>
+          <div className="flex gap-1">
+            {(['DC', 'AC', 'GND'] as const).map((c) => (
+              <button
+                key={`c2-${c}`}
+                onClick={() => updateScope({ ch2Coupling: c })}
+                className={`flex-1 rounded-sharp border py-0.5 font-mono text-[9.5px] ${
+                  scope.ch2Coupling === c
+                    ? 'border-amber-500 bg-amber-500/15 text-bench-amber'
+                    : 'border-bench-border bg-bench-surface text-bench-muted'
+                }`}
+              >
+                2:{c}
+              </button>
+            ))}
+          </div>
+        </div>
+
         <div className="mt-1.5 grid grid-cols-2 gap-1.5">
           <button
             onClick={() => setActiveTool(activeTool === 'scope_ch1' ? 'select' : 'scope_ch1')}
+            aria-pressed={activeTool === 'scope_ch1'}
             className={`rounded-sharp border px-2 py-1 text-[11px] font-medium ${
               activeTool === 'scope_ch1'
-                ? 'border-teal-500 bg-teal-600 text-white'
-                : 'border-teal-500/40 bg-teal-500/10 text-teal-400'
+                ? 'border-teal-600 bg-teal-600 text-white'
+                : 'border-teal-500/40 bg-teal-500/10 text-bench-accent'
             }`}
           >
             Probe CH1
           </button>
           <button
             onClick={() => setActiveTool(activeTool === 'scope_ch2' ? 'select' : 'scope_ch2')}
+            aria-pressed={activeTool === 'scope_ch2'}
             className={`rounded-sharp border px-2 py-1 text-[11px] font-medium ${
               activeTool === 'scope_ch2'
-                ? 'border-amber-500 bg-amber-600 text-white'
-                : 'border-amber-500/40 bg-amber-500/10 text-amber-400'
+                ? 'border-amber-600 bg-amber-600 text-white'
+                : 'border-amber-500/40 bg-amber-500/10 text-bench-amber'
             }`}
           >
             Probe CH2
@@ -415,6 +598,7 @@ export const InstrumentsPanel: React.FC = () => {
           </div>
           <button
             onClick={() => updateFg({ enabled: !fg.enabled })}
+            aria-pressed={fg.enabled}
             className={`rounded-sharp px-2 py-0.5 font-mono text-[10px] font-semibold ${
               fg.enabled ? 'bg-emerald-600 text-white' : 'bg-bench-elevated text-bench-muted'
             }`}
@@ -428,6 +612,7 @@ export const InstrumentsPanel: React.FC = () => {
             <button
               key={wf}
               onClick={() => updateFg({ waveform: wf })}
+              aria-pressed={fg.waveform === wf}
               className={`rounded-sharp border py-1 text-[10px] capitalize ${
                 fg.waveform === wf
                   ? 'border-bench-accent bg-bench-accent text-white'
@@ -439,7 +624,7 @@ export const InstrumentsPanel: React.FC = () => {
           ))}
         </div>
 
-        <div className="mt-2 space-y-1.5 font-mono text-[11px] tabular-nums">
+        <div className="mt-2 space-y-2 font-mono text-[11px] tabular-nums">
           <div>
             <div className="flex justify-between text-bench-muted">
               <span>Frequency</span>
@@ -450,9 +635,10 @@ export const InstrumentsPanel: React.FC = () => {
               min={50}
               max={10000}
               step={50}
+              aria-label="Function Generator Frequency"
               value={fg.frequency}
               onChange={(e) => updateFg({ frequency: Number(e.target.value) })}
-              className="w-full accent-teal-500"
+              className="w-full accent-teal-600"
             />
           </div>
           <div>
@@ -465,9 +651,26 @@ export const InstrumentsPanel: React.FC = () => {
               min={0.5}
               max={20}
               step={0.5}
+              aria-label="Function Generator Amplitude Vpp"
               value={fg.amplitudeVpp}
               onChange={(e) => updateFg({ amplitudeVpp: Number(e.target.value) })}
-              className="w-full accent-teal-500"
+              className="w-full accent-teal-600"
+            />
+          </div>
+          <div>
+            <div className="flex justify-between text-bench-muted">
+              <span>DC Offset</span>
+              <span className="text-bench-ink">{fg.dcOffset.toFixed(1)} V</span>
+            </div>
+            <input
+              type="range"
+              min={-5}
+              max={5}
+              step={0.5}
+              aria-label="Function Generator DC Offset"
+              value={fg.dcOffset}
+              onChange={(e) => updateFg({ dcOffset: Number(e.target.value) })}
+              className="w-full accent-teal-600"
             />
           </div>
         </div>
@@ -514,7 +717,7 @@ export const InstrumentsPanel: React.FC = () => {
                 </div>
                 <div className="flex items-center gap-1">
                   <Volume2 className={`h-3.5 w-3.5 ${simulation.myrio.buzzerOn ? 'text-red-500' : 'text-bench-muted'}`} />
-                  <span className={simulation.myrio.buzzerOn ? 'font-bold text-red-400' : 'text-bench-muted'}>
+                  <span className={simulation.myrio.buzzerOn ? 'font-bold text-bench-danger' : 'text-bench-muted'}>
                     {simulation.myrio.buzzerOn ? 'BUZZER ON' : 'Buzzer OFF'}
                   </span>
                 </div>
@@ -533,17 +736,35 @@ export const InstrumentsPanel: React.FC = () => {
                 min={20}
                 max={60}
                 step={1}
+                aria-label="myRIO Temperature Threshold"
                 value={myrio.thresholdTempC}
                 onChange={(e) => updateMyRio({ thresholdTempC: Number(e.target.value) })}
-                className="w-full accent-teal-500"
+                className="w-full accent-teal-600"
               />
               <div className="rounded-sharp border border-bench-border bg-[#0b1218] p-2 font-mono text-[10px]">
-                <div className="mb-1 flex items-center gap-1 text-sky-400">
-                  <Radio className="h-3 w-3" /> HC-05 UART Terminal (9600 bps)
+                <div className="mb-1 flex items-center justify-between text-sky-400">
+                  <span className="flex items-center gap-1">
+                    <Radio className="h-3 w-3" /> HC-05 UART (9600 bps)
+                  </span>
+                  <button
+                    onClick={() => setUartLog([])}
+                    className="text-[9px] text-slate-400 hover:text-white"
+                  >
+                    Clear
+                  </button>
                 </div>
                 <div className={simulation.myrio.buzzerOn ? 'font-semibold text-red-400' : 'text-emerald-400'}>
                   &gt; {simulation.myrio.btMessage} ({simulation.myrio.tempC.toFixed(1)} °C)
                 </div>
+                {uartLog.length > 1 && (
+                  <div className="mt-1 max-h-16 space-y-0.5 overflow-y-auto border-t border-slate-800 pt-1 text-[9px] text-slate-400">
+                    {uartLog.slice(1, 5).map((entry, idx) => (
+                      <div key={idx} className={entry.alert ? 'text-red-400/80' : 'text-slate-400'}>
+                        [{entry.time}] {entry.msg}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
           )}

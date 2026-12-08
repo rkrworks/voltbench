@@ -1,25 +1,32 @@
 # VoltBench — Virtual Basic Electronics Laboratory (CBIT R-26)
 
-VoltBench is an interactive 2D/3D virtual electronics laboratory and real Modified Nodal Analysis (MNA) circuit simulator built specifically for the **Chaitanya Bharathi Institute of Technology (A) R-26 Basic Electronics Lab** curriculum (Department of ECE).
+VoltBench (`v2.0.0`) is an interactive 2D/3D virtual electronics laboratory and real Modified Nodal Analysis (MNA) circuit simulator built specifically for the **Chaitanya Bharathi Institute of Technology (A) R-26 Basic Electronics Lab** curriculum (Department of ECE).
 
-Students can construct circuits on an 840-tie-point solderless breadboard, wire components with colour-coded jumper leads, attach Digital Multimeter and Dual-Trace Oscilloscope probes, operate DC/AC power supplies and a Function Generator, record live simulated observations, plot characteristic curves, and verify circuits without physical hardware.
+Students can construct circuits on an 840-tie-point solderless breadboard, wire components with colour-coded jumper leads, probe circuits with Digital Multimeter and Dual-Trace CRO controls, operate DC/AC power supplies and a Function Generator, diagnose injected faults, explore semiconductor characteristics independently, compare saved circuit revisions A/B, record simulated lab notebooks, and track personal mastery toward practical exams.
 
-> **Educational Simulation Notice:** VoltBench is a browser-based mathematical circuit simulator designed for learning and pre-lab preparation. Virtual instruments and virtual NI myRIO interfaces do not substitute for physical laboratory safety procedures or hardware-verified testing.
+> **Educational Simulation Notice:** VoltBench is a browser-based mathematical circuit simulator designed for learning and pre-lab preparation. All calculated readings, tables, graphs, and virtual NI myRIO / HC-05 interfaces are **clearly labeled as `[SIMULATED]`** and do not substitute for physical laboratory safety procedures or hardware verification.
 
-## Highlights
+## Core Workbench & Curriculum
 
-- **Complete CBIT R-26 Curriculum (All 13 Experiments):** Extracted directly from the 77-page *R-26 Basic Electronics Lab Observation Notes* and *External Exam Quick Reference Guide*, preserving exact part numbers (`BY127`, `EZ4.7`, `ECZ 5.6V`, `SL100`, `BC547`, `SK100`, `BFW10`, `LM741`, `LM35`, `HC-05`, `NI myRIO-1900`), component values, observation tables, formulas, precautions, and documented source-manual errata.
-- **Real Electrical Simulation Engine (Zero Hardcoded Readings):** Modified Nodal Analysis (MNA) with damped Newton-Raphson nonlinear iteration and Backward Euler transient integration for resistors, capacitors, inductors, Shockley PN/Zener diodes, LEDs, Ebers-Moll BJTs (with Early effect), Shichman-Hodges JFETs, MOSFETs, and IC 741 op-amps with $\pm 13.5\text{ V}$ rail clamping.
-- **Authentic 840-Point Solderless Breadboard:** Horizontal power rails (`+`/`−`), 5-hole vertical terminal strips (`A–E`, `F–J`), central DIP IC isolation trench, hover node-continuity highlighting, drag-and-drop component placement, rotate/delete, colour-coded wiring, and animated Conventional vs. Electron current flow.
-- **Functional Virtual Instruments:** Digital Multimeter (DCV, ACV, DCA, Ω, Diode Test, Continuity, Capacitance, Inductance), Dual-Trace CRO with X–Y Lissajous mode, Dual DC Power Supply (Ch A/B, $\pm 15\text{ V}$ dual rail, 9–0–9 V 50 Hz center-tapped transformer), Function Generator (Sine, Square, Triangle, Ramp), and Virtual NI myRIO-1900 + HC-05 Bluetooth UART terminal.
-- **Smart Circuit Verification, Auto-Sweep & Challenges:** Click **Check Circuit** for actionable electrical diagnostics, run **Auto-Sweep** to capture live simulated curves into the observation table and interactive SVG graph plotter, and complete 6 simulation-graded engineering challenges.
-- **Optional Synchronized 3D View:** Lazy-loaded Three.js WebGL 3D breadboard sharing the exact same circuit store as the 2D workspace.
-- **Light, Dark & System Themes + Vercel Ready:** Clean SPA configuration (`vercel.json`) with zero backend dependencies.
+- **Complete CBIT R-26 Curriculum (All 13 Experiments):** Built directly around the 77-page *R-26 Basic Electronics Lab Observation Notes* and *External Exam Quick Reference Guide*, preserving exact part numbers (`BY127`, `EZ4.7`, `ECZ 5.6V`, `SL100`, `BC547`, `SK100`, `BC557`, `BFW10`, `2N7000`, `LM741`, `LM358`, `LM35`, `HC-05`, `NI myRIO-1900`), alternate sub-presets (`Part A` / `Zener Reverse Breakdown` / `Differential` / `Integrator` / `Differentiator`), formulas, precautions, and documented source-manual errata.
+- **Real Electrical Simulation Engine (Zero Hardcoded Readings):** Modified Nodal Analysis (MNA) with damped Newton-Raphson nonlinear iteration and Backward Euler transient integration for resistors, capacitors, inductors, Shockley PN/Zener diodes (strictly passive reverse breakdown), LEDs, Ebers-Moll BJTs (with Early effect and symmetric forward/reverse transport), Shichman-Hodges JFETs, MOSFETs, and IC 741/358 op-amps with smooth $C^1$ rail clamping, powered-rail checks, and finite KCL rail return.
+- **Authentic 840-Point Solderless Breadboard:** Horizontal power rails (`+`/`-`), 5-hole vertical terminal strips (`A–E`, `F–J`), central DIP IC isolation trench, hover node-continuity highlighting, pointer-captured drag/wire placement, boundary-clamped pin rotation, colour-coded jumper leads, and animated Conventional vs. Electron current flow.
+- **Virtual Instruments:** Digital Multimeter (`DCV`, `ACV` true RMS, `DCA` & `ACA` with 0.1 Ω shunt, `OHM` & `CONT` isolated resistive network solver, `DIODE`, `CAP`, `IND` + Probe Swap), Dual-Trace CRO (CH1/CH2, Time/Div sweep scaling, rising-edge trigger, DC/AC/GND coupling, Hold, Auto-Scale, X–Y Lissajous, Ripple Factor), Dual DC Power Supply (fine ±0.1 V steps, ±15 V rails, 9–0–9 V 50 Hz transformer), Function Generator (Sine, Square, Triangle, Ramp + DC offset), and Virtual NI myRIO-1900 + HC-05 UART terminal.
+- **Synchronized 2D / Schematic / 3D Views:** Lazy-loaded Three.js WebGL 3D breadboard with live theme synchronization and GPU resource disposal, sharing the single Zustand store (`useLabStore`).
+- **Accessibility, Responsive Panels & Resilience:** Resizable sidebars and bottom drawer, auto-collapse on `< 1024px` viewports, keyboard navigation with `isContentEditable` shortcut guards, `prefers-reduced-motion` support, print stylesheet, safe `localStorage` persistence with quota warnings, and full JSON circuit export/import recovery.
+
+## Five Integrated Laboratory Features
+
+1. **Intelligent Virtual Lab Notebook (`Notebook`):** Automatically compiles Aim, Apparatus, live circuit components & simulated telemetry, connection verification score, editable observation tables, SVG graphs, dynamic/static resistance/ripple/gain/LM35 calculation summaries, precautions, and student notes. Supports multi-session local save/restore, CSV export, and printable / browser-PDF academic reports.
+2. **Fault Injection & Troubleshooting Lab (`Fault Lab`):** 11 realistic electrical fault scenarios (`Beginner`, `Intermediate`, `Advanced`) including open/short resistors, reversed diodes, open BJT terminals, swapped BJT B–C pins, leaky capacitors, missing op-amp supply rails, and heavy load collapse. Hides fault metadata on the breadboard so students must probe with DMM/CRO/PSU, manage a 2-hint budget, submit diagnoses, and view scored explanations.
+3. **Component Characteristic Explorer (`Explorer`):** Independent live-MNA sweep sandbox covering 11 interactive devices (Silicon Diode `BY127`, Zener `EZ`, LED, BJT Output & Input, JFET `BFW10`, MOSFET `2N7000`, Op-Amp Transfer, RC Charge/Discharge, Capacitor Reactance $X_C$, Resistor Networks) with tunable supply/resistance/capacitance/frequency/$\beta_F$/temperature, theoretical curve overlay, and Config A vs. B pinning.
+4. **Circuit Versioning & A/B Comparison (`Compare`):** Save named circuit snapshots into a local experiment timeline, highlight added/removed/modified components, wires, and instrument settings, compare live simulated currents, DMM/CRO readings, and overlaid waveforms side-by-side, and restore any prior snapshot.
+5. **Personal Progress & Practice System (`Progress`):** Local mastery dashboard tracking completed labs, challenges, fault accuracy, practical exam accuracy, study streak, and active bench time; surfaces weak-area revision cards; provides 39 post-experiment quiz questions (3 per lab); and runs a **Randomised Practical Examination Simulator** with graded circuit verification, readings evaluation, and observation-based viva checks.
 
 ## Quick Start
 
 ### Prerequisites
-- Node.js 18+ and npm 9+
+- Node.js 18+ (verified on Node.js 22) and npm 9+
 
 ### Install Dependencies
 ```bash
@@ -32,13 +39,10 @@ npm run dev
 ```
 Open `http://localhost:5173` in your browser.
 
-### Run Unit & Integration Tests
+### Typecheck, Automated Tests & Production Build
 ```bash
+npm run typecheck
 npm test
-```
-
-### Production Build & Local Preview
-```bash
 npm run build
 npm run preview
 ```
@@ -47,17 +51,9 @@ npm run preview
 
 VoltBench is a zero-backend static Vite + React + TypeScript SPA with `vercel.json` pre-configured for SPA rewrites and immutable asset caching:
 
-1. Initialize Git and push to GitHub:
-   ```bash
-   git init
-   git add .
-   git commit -m "Initial commit: VoltBench Virtual Basic Electronics Lab"
-   git branch -M main
-   git remote add origin <your-repo-url>
-   git push -u origin main
-   ```
+1. Push the repository to GitHub (see Git commands in project setup).
 2. Import the repository in [Vercel](https://vercel.com/new).
-3. Vercel auto-detects Vite (`npm run build` → `dist/`). No environment variables are required.
+3. Vercel auto-detects Vite (`npm run build` → `dist/`). No environment variables or backend services are required.
 4. Click **Deploy**.
 
 ## Keyboard Shortcuts
@@ -67,11 +63,11 @@ VoltBench is a zero-backend static Vite + React + TypeScript SPA with `vercel.js
 | `V` | Select / Move tool |
 | `W` | Wire connection tool |
 | `R` | Rotate selected component 90° |
-| `Delete` / `Backspace` | Delete selected component or wire |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
+| `Delete` / `Backspace` | Delete selected component or wire (guarded when typing/focusing buttons) |
+| `Ctrl+Z` / `Ctrl+Y` | Undo / Redo (with single-step drag coalescing) |
 | `Ctrl+K` | Open Command Palette |
 | `Escape` | Cancel pending wire or close modal |
-| `Shift + Drag` / `Wheel` | Pan / Zoom breadboard |
+| `Shift + Drag` / `Wheel` | Pan / Zoom breadboard (non-passive pointer/wheel handling) |
 
 ## Documentation
 

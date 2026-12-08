@@ -7,10 +7,10 @@
   --surface: #ffffff;
   --panel: #fbfbfa;
   --elevated: #f1f1ed;
-  --border: rgba(20, 24, 31, 0.11);
-  --border-strong: rgba(20, 24, 31, 0.22);
+  --border: rgba(20, 24, 31, 0.12);
+  --border-strong: rgba(20, 24, 31, 0.24);
   --ink: #14181f;
-  --muted: #5b6472;
+  --muted: #525b68;
   --accent: #0f766e;
   --accent-hover: #0d9488;
   --accent-soft: rgba(15, 118, 110, 0.1);
@@ -27,7 +27,7 @@
   --border: rgba(235, 240, 247, 0.1);
   --border-strong: rgba(235, 240, 247, 0.2);
   --ink: #edf1f7;
-  --muted: #8b95a5;
+  --muted: #94a0b2;
   --accent: #14b8a6;
   --accent-hover: #2dd4bf;
   --accent-soft: rgba(20, 184, 166, 0.14);
@@ -79,6 +79,23 @@ body,
   outline-offset: 1px;
 }
 
+/* Skip link for keyboard navigation */
+.skip-link {
+  position: fixed;
+  left: -9999px;
+  top: 8px;
+  z-index: 100;
+  background: var(--accent);
+  color: #ffffff;
+  padding: 6px 12px;
+  border-radius: 4px;
+  font-size: 12px;
+  font-weight: 600;
+}
+.skip-link:focus {
+  left: 8px;
+}
+
 /* Current flow animation */
 @keyframes currentFlowForward {
   from {
@@ -104,4 +121,51 @@ body,
 
 .animate-current-rev {
   animation: currentFlowReverse 0.8s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+  .animate-current-fwd,
+  .animate-current-rev {
+    animation: none !important;
+  }
+}
+
+/* Clean academic PDF / print formatting for Lab Notebook */
+@media print {
+  html,
+  body,
+  #root {
+    height: auto !important;
+    width: 100% !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+  .no-print {
+    display: none !important;
+  }
+  .print-report {
+    display: block !important;
+    position: static !important;
+    width: 100% !important;
+    max-width: none !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+    background: #ffffff !important;
+    color: #111827 !important;
+  }
+  .print-avoid-break {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
 }

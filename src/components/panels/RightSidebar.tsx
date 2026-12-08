@@ -1,8 +1,10 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   AlertTriangle,
   BookMarked,
+  Bug,
   CheckCircle2,
+  ClipboardCheck,
   Gauge,
   GraduationCap,
   Info,
@@ -45,19 +47,59 @@ export const RightSidebar: React.FC = () => {
     workMode,
     guidedStepIndex,
     setGuidedStepIndex,
+    activeFaultSession,
+    setWorkspaceView,
+    activeExam,
+    submitPracticalExam,
+    exitPracticalExam,
+    panelSizes,
+    setPanelSizes,
   } = useLabStore();
 
+  const [examInput, setExamInput] = useState('');
   const selectedComp = components.find((c) => c.id === selectedComponentId) ?? null;
   const selectedDef = selectedComp ? COMPONENT_LIBRARY[selectedComp.type] : null;
   const selectedSim = selectedComp ? simulation.components[selectedComp.id] : null;
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
   const activeChallenge = CHALLENGES.find((c) => c.id === activeChallengeId);
+  const hideFaultDetails = Boolean(activeFaultSession && !activeFaultSession.submitted);
+
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = panelSizes.rightWidth;
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(260, Math.min(440, startW - (ev.clientX - startX)));
+      setPanelSizes({ rightWidth: next });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-bench-border bg-bench-surface">
+    <aside
+      style={{ width: panelSizes.rightWidth }}
+      className="relative flex h-full shrink-0 flex-col border-l border-bench-border bg-bench-surface"
+      aria-label="Right Instruments, Inspector, and Lab Guide Sidebar"
+    >
+      {/* Left Resize Handle */}
+      <div
+        onPointerDown={startResize}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize right sidebar"
+        className="absolute left-0 top-0 bottom-0 z-20 w-1 cursor-col-resize hover:bg-bench-accent/50"
+      />
+
       {/* Tabs */}
-      <div className="grid grid-cols-3 border-b border-bench-border text-[11px] font-medium">
+      <div role="tablist" className="grid grid-cols-3 border-b border-bench-border text-[11px] font-medium">
         <button
+          role="tab"
+          aria-selected={rightTab === 'instruments'}
           onClick={() => setRightTab('instruments')}
           className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
             rightTab === 'instruments'
@@ -69,6 +111,8 @@ export const RightSidebar: React.FC = () => {
           Bench
         </button>
         <button
+          role="tab"
+          aria-selected={rightTab === 'inspector'}
           onClick={() => setRightTab('inspector')}
           className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
             rightTab === 'inspector'
@@ -80,6 +124,8 @@ export const RightSidebar: React.FC = () => {
           Inspector
         </button>
         <button
+          role="tab"
+          aria-selected={rightTab === 'manual'}
           onClick={() => setRightTab('manual')}
           className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
             rightTab === 'manual'
@@ -118,6 +164,7 @@ export const RightSidebar: React.FC = () => {
                         onClick={() => rotateComponent(selectedComp.id)}
                         className="rounded-sharp border border-bench-border p-1.5 text-bench-muted hover:text-bench-ink"
                         title="Rotate 90°"
+                        aria-label="Rotate component 90 degrees"
                       >
                         <RotateCw className="h-3.5 w-3.5" />
                       </button>
@@ -126,14 +173,21 @@ export const RightSidebar: React.FC = () => {
                       onClick={() => removeComponent(selectedComp.id)}
                       className="rounded-sharp border border-bench-danger/40 p-1.5 text-bench-danger hover:bg-bench-danger/10"
                       title="Delete component"
+                      aria-label="Delete component"
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
 
+                {hideFaultDetails && (
+                  <div className="rounded-panel border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-bench-amber">
+                    Troubleshooting Mode Active: Internal component fault properties are hidden. Use the DMM and CRO to diagnose!
+                  </div>
+                )}
+
                 {/* Live EIA Colour Bands Preview for Resistors */}
-                {selectedComp.type === 'resistor' && (() => {
+                {selectedComp.type === 'resistor' && !hideFaultDetails && (() => {
                   const bands = getResistorColorBands(selectedComp.props.resistance ?? 1000);
                   return (
                     <div className="rounded-panel border border-bench-border bg-bench-panel p-2.5">
@@ -154,204 +208,288 @@ export const RightSidebar: React.FC = () => {
                 })()}
 
                 {/* Editable Properties */}
-                <div className="space-y-2.5 rounded-panel border border-bench-border bg-bench-panel p-2.5">
-                  {(selectedComp.type === 'resistor' || selectedComp.type === 'variable_resistor') && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Resistance</span>
-                        <strong className="text-bench-ink">
-                          {formatResistance(selectedComp.props.resistance ?? 1000)}
-                        </strong>
+                {!hideFaultDetails && (
+                  <div className="space-y-2.5 rounded-panel border border-bench-border bg-bench-panel p-2.5">
+                    {(selectedComp.type === 'resistor' || selectedComp.type === 'variable_resistor') && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Resistance</span>
+                          <strong className="text-bench-ink">
+                            {formatResistance(selectedComp.props.resistance ?? 1000)}
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={100}
+                          max={selectedComp.type === 'variable_resistor' ? 10000 : 100000}
+                          step={100}
+                          aria-label="Component Resistance"
+                          value={selectedComp.props.resistance ?? 1000}
+                          onChange={(e) =>
+                            updateComponentProps(selectedComp.id, { resistance: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full accent-teal-600"
+                        />
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {[220, 470, 1000, 1600, 4700, 10000, 100000].map((val) => (
+                            <button
+                              key={val}
+                              onClick={() => updateComponentProps(selectedComp.id, { resistance: val })}
+                              className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
+                            >
+                              {formatResistance(val)}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <input
-                        type="range"
-                        min={100}
-                        max={selectedComp.type === 'variable_resistor' ? 10000 : 100000}
-                        step={100}
-                        value={selectedComp.props.resistance ?? 1000}
-                        onChange={(e) =>
-                          updateComponentProps(selectedComp.id, { resistance: Number(e.target.value) })
+                    )}
+
+                    {selectedComp.type === 'potentiometer' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Wiper Position</span>
+                          <strong className="text-bench-ink">
+                            {Math.round((selectedComp.props.wiper ?? 0.5) * 100)}% of {formatResistance(selectedComp.props.resistance ?? 10000)}
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.05}
+                          max={0.95}
+                          step={0.05}
+                          aria-label="Potentiometer Wiper"
+                          value={selectedComp.props.wiper ?? 0.5}
+                          onChange={(e) =>
+                            updateComponentProps(selectedComp.id, { wiper: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full accent-teal-600"
+                        />
+                      </div>
+                    )}
+
+                    {(selectedComp.type === 'capacitor_ceramic' || selectedComp.type === 'capacitor_electrolytic') && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Capacitance</span>
+                          <strong className="text-bench-ink">
+                            {formatCapacitance(selectedComp.props.capacitance ?? 1e-6)}
+                          </strong>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {[1e-9, 1e-8, 1e-7, 10e-6, 100e-6, 470e-6].map((val) => (
+                            <button
+                              key={val}
+                              onClick={() => updateComponentProps(selectedComp.id, { capacitance: val })}
+                              className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
+                            >
+                              {formatCapacitance(val)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {selectedComp.type === 'inductor' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Inductance</span>
+                          <strong className="text-bench-ink">
+                            {formatInductance(selectedComp.props.inductance ?? 10e-3)}
+                          </strong>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-1">
+                          {[100e-6, 1e-3, 4.7e-3, 10e-3, 22e-3].map((val) => (
+                            <button
+                              key={val}
+                              onClick={() => updateComponentProps(selectedComp.id, { inductance: val })}
+                              className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
+                            >
+                              {formatInductance(val)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {selectedComp.type === 'diode_zener' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Zener Vz</span>
+                          <strong className="text-bench-ink">{(selectedComp.props.vz ?? 4.7).toFixed(1)} V</strong>
+                        </div>
+                        <div className="mt-1 flex gap-1">
+                          {[3.3, 4.7, 5.6, 9.1, 12.0].map((v) => (
+                            <button
+                              key={v}
+                              onClick={() => updateComponentProps(selectedComp.id, { vz: v })}
+                              className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-0.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent"
+                            >
+                              {v}V
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {selectedComp.type === 'led' && (
+                      <div>
+                        <div className="mb-1 font-mono text-[11px] text-bench-muted">LED Colour</div>
+                        <div className="grid grid-cols-5 gap-1">
+                          {(['red', 'green', 'yellow', 'blue', 'white'] as const).map((col) => (
+                            <button
+                              key={col}
+                              onClick={() => updateComponentProps(selectedComp.id, { ledColor: col })}
+                              className={`rounded-sharp border py-0.5 font-mono text-[10px] capitalize ${
+                                (selectedComp.props.ledColor ?? 'red') === col
+                                  ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+                                  : 'border-bench-border bg-bench-surface text-bench-muted'
+                              }`}
+                            >
+                              {col}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {(selectedComp.type === 'bjt_npn' || selectedComp.type === 'bjt_pnp') && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Forward Gain β (hfe)</span>
+                          <strong className="text-bench-ink">{selectedComp.props.beta ?? 110}</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={40}
+                          max={300}
+                          step={5}
+                          aria-label="BJT Current Gain Beta"
+                          value={selectedComp.props.beta ?? 110}
+                          onChange={(e) =>
+                            updateComponentProps(selectedComp.id, { beta: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full accent-teal-600"
+                        />
+                      </div>
+                    )}
+
+                    {selectedComp.type === 'ldr' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Illumination</span>
+                          <strong className="text-bench-amber">
+                            {selectedComp.props.illumination ?? 50}% ({formatResistance(getLdrResistance(selectedComp.props.illumination ?? 50))})
+                          </strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          aria-label="LDR Illumination Percentage"
+                          value={selectedComp.props.illumination ?? 50}
+                          onChange={(e) =>
+                            updateComponentProps(selectedComp.id, { illumination: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full accent-amber-500"
+                        />
+                      </div>
+                    )}
+
+                    {(selectedComp.type === 'lm35' || selectedComp.type === 'thermistor_ntc') && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Temperature</span>
+                          <strong className="text-bench-amber">{selectedComp.props.temperature ?? 28} °C</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={10}
+                          max={75}
+                          step={1}
+                          aria-label="Sensor Temperature Celsius"
+                          value={selectedComp.props.temperature ?? 28}
+                          onChange={(e) =>
+                            updateComponentProps(selectedComp.id, { temperature: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full accent-amber-500"
+                        />
+                      </div>
+                    )}
+
+                    {(selectedComp.type === 'switch_spst' || selectedComp.type === 'push_button') && (
+                      <button
+                        onClick={() =>
+                          updateComponentProps(selectedComp.id, { closed: !selectedComp.props.closed })
                         }
-                        className="mt-1 w-full accent-teal-500"
-                      />
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {[220, 470, 1000, 1600, 4700, 10000, 100000].map((val) => (
-                          <button
-                            key={val}
-                            onClick={() => updateComponentProps(selectedComp.id, { resistance: val })}
-                            className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
-                          >
-                            {formatResistance(val)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                        className={`w-full rounded-sharp py-1.5 font-mono text-xs font-semibold text-white ${
+                          selectedComp.props.closed ? 'bg-emerald-600' : 'bg-red-600'
+                        }`}
+                      >
+                        State: {selectedComp.props.closed ? 'CLOSED (ON)' : 'OPEN (OFF)'} — Click to Toggle
+                      </button>
+                    )}
 
-                  {(selectedComp.type === 'capacitor_ceramic' || selectedComp.type === 'capacitor_electrolytic') && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Capacitance</span>
-                        <strong className="text-bench-ink">
-                          {formatCapacitance(selectedComp.props.capacitance ?? 1e-6)}
-                        </strong>
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {[1e-9, 1e-8, 1e-7, 10e-6, 100e-6, 470e-6].map((val) => (
-                          <button
-                            key={val}
-                            onClick={() => updateComponentProps(selectedComp.id, { capacitance: val })}
-                            className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
-                          >
-                            {formatCapacitance(val)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {selectedComp.type === 'inductor' && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Inductance</span>
-                        <strong className="text-bench-ink">
-                          {formatInductance(selectedComp.props.inductance ?? 10e-3)}
-                        </strong>
-                      </div>
-                      <div className="mt-1.5 flex flex-wrap gap-1">
-                        {[100e-6, 1e-3, 4.7e-3, 10e-3, 22e-3].map((val) => (
-                          <button
-                            key={val}
-                            onClick={() => updateComponentProps(selectedComp.id, { inductance: val })}
-                            className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
-                          >
-                            {formatInductance(val)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {selectedComp.type === 'diode_zener' && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Zener Vz</span>
-                        <strong className="text-bench-ink">{(selectedComp.props.vz ?? 4.7).toFixed(1)} V</strong>
-                      </div>
-                      <div className="mt-1 flex gap-1">
-                        {[3.3, 4.7, 5.6, 9.1, 12.0].map((v) => (
-                          <button
-                            key={v}
-                            onClick={() => updateComponentProps(selectedComp.id, { vz: v })}
-                            className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-0.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent"
-                          >
-                            {v}V
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {selectedComp.type === 'ldr' && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Illumination</span>
-                        <strong className="text-bench-amber">
-                          {selectedComp.props.illumination ?? 50}% ({formatResistance(getLdrResistance(selectedComp.props.illumination ?? 50))})
-                        </strong>
-                      </div>
-                      <input
-                        type="range"
-                        min={0}
-                        max={100}
-                        step={5}
-                        value={selectedComp.props.illumination ?? 50}
-                        onChange={(e) =>
-                          updateComponentProps(selectedComp.id, { illumination: Number(e.target.value) })
+                    {selectedComp.type === 'switch_spdt' && (
+                      <button
+                        onClick={() =>
+                          updateComponentProps(selectedComp.id, {
+                            spdtThrow: selectedComp.props.spdtThrow === 'B' ? 'A' : 'B',
+                          })
                         }
-                        className="mt-1 w-full accent-amber-500"
-                      />
-                    </div>
-                  )}
+                        className="w-full rounded-sharp bg-bench-accent py-1.5 font-mono text-xs font-semibold text-white"
+                      >
+                        SPDT Throw: {selectedComp.props.spdtThrow ?? 'A'} — Click to Switch
+                      </button>
+                    )}
 
-                  {(selectedComp.type === 'lm35' || selectedComp.type === 'thermistor_ntc') && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Temperature</span>
-                        <strong className="text-bench-amber">{selectedComp.props.temperature ?? 28} °C</strong>
+                    {selectedComp.type === 'battery' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Battery Voltage</span>
+                          <strong className="text-bench-ink">{selectedComp.props.voltage ?? 9} V</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={1.5}
+                          max={24}
+                          step={0.5}
+                          aria-label="Battery Voltage"
+                          value={selectedComp.props.voltage ?? 9}
+                          onChange={(e) =>
+                            updateComponentProps(selectedComp.id, { voltage: Number(e.target.value) })
+                          }
+                          className="mt-1 w-full accent-teal-600"
+                        />
                       </div>
-                      <input
-                        type="range"
-                        min={10}
-                        max={75}
-                        step={1}
-                        value={selectedComp.props.temperature ?? 28}
-                        onChange={(e) =>
-                          updateComponentProps(selectedComp.id, { temperature: Number(e.target.value) })
-                        }
-                        className="mt-1 w-full accent-amber-500"
-                      />
-                    </div>
-                  )}
+                    )}
 
-                  {(selectedComp.type === 'switch_spst' || selectedComp.type === 'push_button') && (
-                    <button
-                      onClick={() =>
-                        updateComponentProps(selectedComp.id, { closed: !selectedComp.props.closed })
-                      }
-                      className={`w-full rounded-sharp py-1.5 font-mono text-xs font-semibold text-white ${
-                        selectedComp.props.closed ? 'bg-emerald-600' : 'bg-red-600'
-                      }`}
-                    >
-                      State: {selectedComp.props.closed ? 'CLOSED (ON)' : 'OPEN (OFF)'} — Click to Toggle
-                    </button>
-                  )}
-
-                  {selectedComp.type === 'battery' && (
-                    <div>
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-bench-muted">Battery Voltage</span>
-                        <strong className="text-bench-ink">{selectedComp.props.voltage ?? 9} V</strong>
+                    {/* Fault injection for manual testing */}
+                    {(selectedComp.type === 'resistor' ||
+                      selectedComp.type === 'diode_si' ||
+                      selectedComp.type === 'diode_zener' ||
+                      selectedComp.type === 'bjt_npn') && (
+                      <div className="border-t border-bench-border pt-2">
+                        <div className="mb-1 text-[10px] text-bench-muted">Component Condition (Testing)</div>
+                        <div className="grid grid-cols-3 gap-1">
+                          {(['normal', 'open', 'short'] as const).map((fm) => (
+                            <button
+                              key={fm}
+                              onClick={() => updateComponentProps(selectedComp.id, { faultMode: fm })}
+                              className={`rounded-sharp border py-0.5 font-mono text-[10px] capitalize ${
+                                (selectedComp.props.faultMode ?? 'normal') === fm
+                                  ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+                                  : 'border-bench-border bg-bench-surface text-bench-muted'
+                              }`}
+                            >
+                              {fm}
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                      <input
-                        type="range"
-                        min={1.5}
-                        max={24}
-                        step={0.5}
-                        value={selectedComp.props.voltage ?? 9}
-                        onChange={(e) =>
-                          updateComponentProps(selectedComp.id, { voltage: Number(e.target.value) })
-                        }
-                        className="mt-1 w-full accent-teal-500"
-                      />
-                    </div>
-                  )}
-
-                  {/* Fault injection for troubleshooting practice */}
-                  {(selectedComp.type === 'resistor' ||
-                    selectedComp.type === 'diode_si' ||
-                    selectedComp.type === 'diode_zener' ||
-                    selectedComp.type === 'bjt_npn') && (
-                    <div className="border-t border-bench-border pt-2">
-                      <div className="mb-1 text-[10px] text-bench-muted">Component Condition (Testing)</div>
-                      <div className="grid grid-cols-3 gap-1">
-                        {(['normal', 'open', 'short'] as const).map((fm) => (
-                          <button
-                            key={fm}
-                            onClick={() => updateComponentProps(selectedComp.id, { faultMode: fm })}
-                            className={`rounded-sharp border py-0.5 font-mono text-[10px] capitalize ${
-                              (selectedComp.props.faultMode ?? 'normal') === fm
-                                ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
-                                : 'border-bench-border bg-bench-surface text-bench-muted'
-                            }`}
-                          >
-                            {fm}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
+                    )}
+                  </div>
+                )}
 
                 {/* Live Simulated Pin Voltages & Branch Current */}
                 {selectedSim && (
@@ -400,6 +538,66 @@ export const RightSidebar: React.FC = () => {
         {/* LAB GUIDE, GUIDED STEPS, VERIFICATION & LEARN MODE */}
         {rightTab === 'manual' && (
           <div className="space-y-3 p-3 text-xs">
+            {/* Active Practical Exam Card */}
+            {activeExam && !activeExam.result && (
+              <div className="rounded-panel border border-bench-accent bg-bench-accent-soft p-3">
+                <div className="flex items-center justify-between font-mono text-[10px] font-semibold uppercase text-bench-accent">
+                  <span className="flex items-center gap-1">
+                    <ClipboardCheck className="h-3.5 w-3.5" /> Practical Exam ({activeExam.spec.difficulty})
+                  </span>
+                  <button onClick={exitPracticalExam} className="text-bench-danger hover:underline">
+                    Exit
+                  </button>
+                </div>
+                <div className="mt-1 text-sm font-semibold text-bench-ink">{activeExam.spec.title}</div>
+                <p className="mt-1 leading-relaxed text-bench-ink">{activeExam.spec.prompt}</p>
+                <div className="mt-2 space-y-1.5 border-t border-bench-border pt-2">
+                  <label className="block text-[11px] font-medium text-bench-ink">
+                    {activeExam.spec.requiredMetricLabel} ({activeExam.spec.requiredMetricUnit || 'value'}):
+                  </label>
+                  <input
+                    type="number"
+                    step="any"
+                    value={examInput}
+                    onChange={(e) => setExamInput(e.target.value)}
+                    placeholder="Enter measured reading..."
+                    className="w-full rounded-sharp border border-bench-border bg-bench-surface px-2 py-1.5 font-mono text-xs text-bench-ink"
+                  />
+                  <button
+                    onClick={() => submitPracticalExam(Number(examInput))}
+                    disabled={examInput.trim() === '' || !Number.isFinite(Number(examInput))}
+                    className="w-full rounded-sharp bg-bench-accent py-1.5 font-semibold text-white hover:bg-bench-accent-hover disabled:opacity-45"
+                  >
+                    Submit Practical Exam
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Active Fault Troubleshooting Card */}
+            {activeFaultSession && (
+              <div className="rounded-panel border border-amber-500/60 bg-amber-500/10 p-3">
+                <div className="flex items-center justify-between font-mono text-[10px] font-semibold uppercase text-bench-amber">
+                  <span className="flex items-center gap-1">
+                    <Bug className="h-3.5 w-3.5" /> Fault Troubleshooting Active
+                  </span>
+                  <span>Meas: {activeFaultSession.measurementsUsed}</span>
+                </div>
+                <div className="mt-1 text-sm font-semibold text-bench-ink">
+                  {activeFaultSession.scenario.title}
+                </div>
+                <p className="mt-1 leading-relaxed text-bench-muted">
+                  {activeFaultSession.scenario.symptomBrief}
+                </p>
+                <button
+                  onClick={() => setWorkspaceView('faultlab')}
+                  className="mt-2 w-full rounded-sharp bg-amber-600 py-1.5 font-semibold text-white hover:bg-amber-700"
+                >
+                  Open Fault Diagnosis Form
+                </button>
+              </div>
+            )}
+
             {/* Active Challenge Card */}
             {activeChallenge && (
               <div className="rounded-panel border border-bench-amber/60 bg-amber-500/10 p-3">
@@ -414,7 +612,7 @@ export const RightSidebar: React.FC = () => {
                 <p className="mt-1 text-[11px] text-bench-muted">Hint: {activeChallenge.hint}</p>
                 <button
                   onClick={evaluateActiveChallenge}
-                  className="mt-2.5 w-full rounded-sharp bg-bench-amber py-1.5 font-semibold text-white hover:opacity-90"
+                  className="mt-2.5 w-full rounded-sharp bg-amber-600 py-1.5 font-semibold text-white hover:bg-amber-700"
                 >
                   Submit & Evaluate Circuit
                 </button>
@@ -422,8 +620,8 @@ export const RightSidebar: React.FC = () => {
                   <div
                     className={`mt-2 rounded-sharp p-2 text-[11px] ${
                       challengeResult.passed
-                        ? 'bg-emerald-500/15 text-emerald-400'
-                        : 'bg-red-500/15 text-red-400'
+                        ? 'bg-emerald-500/15 text-bench-success'
+                        : 'bg-red-500/15 text-bench-danger'
                     }`}
                   >
                     <strong>{challengeResult.passed ? 'PASSED' : 'NOT YET'}:</strong>{' '}
@@ -445,9 +643,9 @@ export const RightSidebar: React.FC = () => {
                 <div className="flex items-center justify-between font-semibold">
                   <span className="flex items-center gap-1.5 text-bench-ink">
                     {verification.passed ? (
-                      <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                      <CheckCircle2 className="h-4 w-4 text-bench-success" />
                     ) : (
-                      <AlertTriangle className="h-4 w-4 text-red-400" />
+                      <AlertTriangle className="h-4 w-4 text-bench-danger" />
                     )}
                     Circuit Check ({verification.score}/100)
                   </span>
@@ -516,13 +714,11 @@ export const RightSidebar: React.FC = () => {
                   </div>
                 )}
 
-                {/* Source-Derived Aim */}
                 <div>
                   <h4 className="font-semibold text-bench-ink">Aim (CBIT Source)</h4>
                   <p className="mt-1 leading-relaxed text-bench-muted">{exp.aim}</p>
                 </div>
 
-                {/* Apparatus */}
                 <div>
                   <h4 className="font-semibold text-bench-ink">Apparatus Required</h4>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4 text-bench-muted">
@@ -532,7 +728,6 @@ export const RightSidebar: React.FC = () => {
                   </ul>
                 </div>
 
-                {/* Procedure */}
                 <div>
                   <h4 className="font-semibold text-bench-ink">Procedure</h4>
                   <ol className="mt-1 list-decimal space-y-1 pl-4 text-bench-muted">
@@ -542,7 +737,6 @@ export const RightSidebar: React.FC = () => {
                   </ol>
                 </div>
 
-                {/* Formulae */}
                 <div>
                   <h4 className="font-semibold text-bench-ink">Formulae</h4>
                   <div className="mt-1 space-y-1">
@@ -560,7 +754,6 @@ export const RightSidebar: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Precautions */}
                 <div>
                   <h4 className="font-semibold text-bench-ink">Precautions</h4>
                   <ul className="mt-1 list-disc space-y-0.5 pl-4 text-bench-muted">
@@ -570,14 +763,12 @@ export const RightSidebar: React.FC = () => {
                   </ul>
                 </div>
 
-                {/* Errata Note if present in PDF */}
                 {exp.errataNote && (
                   <div className="rounded-panel border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-bench-amber">
                     <strong>Curriculum Audit Note:</strong> {exp.errataNote}
                   </div>
                 )}
 
-                {/* Separate Educational Learn Mode Toggle */}
                 <div className="border-t border-bench-border pt-2.5">
                   <button
                     onClick={() => setLearnModeOpen(!learnModeOpen)}

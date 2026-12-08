@@ -1,14 +1,16 @@
-import React, { useMemo, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   BookOpen,
   CheckCircle2,
   Cpu,
+  Download,
   FolderOpen,
   Plus,
   Save,
   Search,
   Trash2,
   Trophy,
+  Upload,
 } from 'lucide-react';
 import { COMPONENT_CATEGORIES, COMPONENT_LIBRARY } from '../../data/components';
 import { EXPERIMENTS } from '../../data/experiments';
@@ -28,14 +30,22 @@ export const LeftSidebar: React.FC = () => {
     saveCurrentCircuit,
     loadSavedCircuit,
     deleteSavedCircuit,
+    exportActiveCircuitJson,
+    importCircuitJson,
     activeChallengeId,
     completedChallenges,
     startChallenge,
+    activeExam,
+    panelSizes,
+    setPanelSizes,
+    pushToast,
   } = useLabStore();
 
   const [search, setSearch] = useState('');
   const [compCategory, setCompCategory] = useState('all');
   const [saveName, setSaveName] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const examLocked = Boolean(activeExam && !activeExam.result);
 
   const filteredComponents = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -62,11 +72,53 @@ export const LeftSidebar: React.FC = () => {
     );
   }, [search]);
 
+  const handleExportJson = () => {
+    const json = exportActiveCircuitJson(saveName);
+    const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `voltbench-${activeExperimentId}-${Date.now()}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    pushToast('success', 'Exported circuit JSON file.');
+  };
+
+  const handleImportFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const text = await file.text();
+    importCircuitJson(text);
+    e.target.value = '';
+  };
+
+  const startResize = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = panelSizes.leftWidth;
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(210, Math.min(380, startW + (ev.clientX - startX)));
+      setPanelSizes({ leftWidth: next });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
   return (
-    <aside className="flex h-full w-64 shrink-0 flex-col border-r border-bench-border bg-bench-surface">
+    <aside
+      style={{ width: panelSizes.leftWidth }}
+      className="relative flex h-full shrink-0 flex-col border-r border-bench-border bg-bench-surface"
+      aria-label="Left Curriculum and Component Sidebar"
+    >
       {/* Tab Bar */}
-      <div className="grid grid-cols-3 border-b border-bench-border text-[11px] font-medium">
+      <div role="tablist" className="grid grid-cols-3 border-b border-bench-border text-[11px] font-medium">
         <button
+          role="tab"
+          aria-selected={leftTab === 'experiments'}
           onClick={() => setLeftTab('experiments')}
           className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
             leftTab === 'experiments'
@@ -78,6 +130,8 @@ export const LeftSidebar: React.FC = () => {
           Labs (13)
         </button>
         <button
+          role="tab"
+          aria-selected={leftTab === 'components'}
           onClick={() => setLeftTab('components')}
           className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
             leftTab === 'components'
@@ -89,6 +143,8 @@ export const LeftSidebar: React.FC = () => {
           Parts
         </button>
         <button
+          role="tab"
+          aria-selected={leftTab === 'saved'}
           onClick={() => setLeftTab('saved')}
           className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
             leftTab === 'saved'
@@ -110,6 +166,7 @@ export const LeftSidebar: React.FC = () => {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
+              aria-label={leftTab === 'experiments' ? 'Filter 13 CBIT labs' : 'Search components'}
               placeholder={leftTab === 'experiments' ? 'Filter 13 CBIT labs...' : 'Search parts (741, BY127...)'}
               className="w-full rounded-sharp border border-bench-border bg-bench-panel py-1.5 pl-8 pr-2.5 text-xs text-bench-ink placeholder:text-bench-muted focus:border-bench-accent focus:outline-none"
             />
@@ -122,6 +179,11 @@ export const LeftSidebar: React.FC = () => {
         {/* TAB 1: ALL 13 CBIT R-26 EXPERIMENTS */}
         {leftTab === 'experiments' && (
           <div className="space-y-1">
+            {examLocked && (
+              <div className="mb-2 rounded-sharp border border-amber-500/40 bg-amber-500/10 px-2 py-1.5 text-[10.5px] text-bench-amber">
+                Practical Exam active — lab switching & presets locked.
+              </div>
+            )}
             {filteredExperiments.map((exp) => {
               const isActive = activeExperimentId === exp.id && !activeChallengeId;
               return (
@@ -134,8 +196,9 @@ export const LeftSidebar: React.FC = () => {
                   }`}
                 >
                   <button
+                    disabled={examLocked && !isActive}
                     onClick={() => selectExperiment(exp.id, true, false)}
-                    className="w-full p-2 text-left"
+                    className="w-full p-2 text-left disabled:opacity-60"
                   >
                     <div className="flex items-center justify-between">
                       <span className="font-mono text-[10px] font-semibold text-bench-accent">
@@ -149,7 +212,7 @@ export const LeftSidebar: React.FC = () => {
                       {exp.shortTitle}
                     </div>
                   </button>
-                  {isActive && exp.altPreset && (
+                  {isActive && exp.altPreset && !examLocked && (
                     <div className="flex gap-1 border-t border-bench-border/70 px-2 py-1.5">
                       <button
                         onClick={() => selectExperiment(exp.id, true, false)}
@@ -180,7 +243,7 @@ export const LeftSidebar: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 2: COMPONENT LIBRARY (DRAG OR CLICK TO PLACE) */}
+        {/* TAB 2: COMPONENT LIBRARY */}
         {leftTab === 'components' && (
           <div className="space-y-2">
             <div className="flex flex-wrap gap-1">
@@ -223,7 +286,7 @@ export const LeftSidebar: React.FC = () => {
                     </div>
                   </div>
                   <button
-                    onClick={() => addComponent(comp.type as ComponentType, 20, comp.isDip ? 4 : 2)}
+                    onClick={() => addComponent(comp.type as ComponentType, 18, comp.isDip ? 4 : 2, true)}
                     className="shrink-0 rounded-sharp border border-bench-border bg-bench-surface p-1 text-bench-muted hover:border-bench-accent hover:text-bench-accent"
                     title={`Insert ${comp.shortName}`}
                     aria-label={`Insert ${comp.shortName}`}
@@ -236,7 +299,7 @@ export const LeftSidebar: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 3: CHALLENGES & SAVED CIRCUITS */}
+        {/* TAB 3: CHALLENGES, SAVED CIRCUITS & JSON IMPORT/EXPORT */}
         {leftTab === 'saved' && (
           <div className="space-y-4">
             {/* Challenges */}
@@ -277,6 +340,34 @@ export const LeftSidebar: React.FC = () => {
               </div>
             </div>
 
+            {/* Export / Import JSON Recovery */}
+            <div className="border-t border-bench-border pt-3">
+              <div className="mb-1.5 text-[11px] font-semibold text-bench-ink">Circuit Backup (JSON)</div>
+              <div className="grid grid-cols-2 gap-1.5">
+                <button
+                  onClick={handleExportJson}
+                  className="flex items-center justify-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent"
+                >
+                  <Download className="h-3.5 w-3.5 text-bench-accent" />
+                  Export
+                </button>
+                <button
+                  onClick={() => fileInputRef.current?.click()}
+                  className="flex items-center justify-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent"
+                >
+                  <Upload className="h-3.5 w-3.5 text-bench-accent" />
+                  Import
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleImportFile}
+                  className="hidden"
+                />
+              </div>
+            </div>
+
             {/* Save / Load Local Circuits */}
             <div className="border-t border-bench-border pt-3">
               <div className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold text-bench-ink">
@@ -288,6 +379,7 @@ export const LeftSidebar: React.FC = () => {
                   type="text"
                   value={saveName}
                   onChange={(e) => setSaveName(e.target.value)}
+                  aria-label="Circuit name to save"
                   placeholder="Circuit name..."
                   className="min-w-0 flex-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1 text-xs text-bench-ink placeholder:text-bench-muted"
                 />
@@ -298,6 +390,7 @@ export const LeftSidebar: React.FC = () => {
                   }}
                   className="rounded-sharp bg-bench-accent px-2 py-1 text-white hover:bg-bench-accent-hover"
                   title="Save current breadboard"
+                  aria-label="Save current breadboard"
                 >
                   <Save className="h-3.5 w-3.5" />
                 </button>
@@ -333,6 +426,15 @@ export const LeftSidebar: React.FC = () => {
           </div>
         )}
       </div>
+
+      {/* Right Resize Handle */}
+      <div
+        onPointerDown={startResize}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize left sidebar"
+        className="absolute right-0 top-0 bottom-0 z-20 w-1 cursor-col-resize hover:bg-bench-accent/50"
+      />
     </aside>
   );
 };

@@ -70,6 +70,17 @@ export interface ComponentDefinition {
   isDip?: boolean;
 }
 
+export type ComponentFaultMode =
+  | 'normal'
+  | 'open'
+  | 'short'
+  | 'reversed'
+  | 'open_base'
+  | 'open_collector'
+  | 'open_emitter'
+  | 'swapped_bc'
+  | 'leaky';
+
 export interface ComponentProperties {
   resistance?: number; // Ohms
   maxResistance?: number; // Ohms for rheostat/pot
@@ -87,7 +98,7 @@ export interface ComponentProperties {
   spdtThrow?: 'A' | 'B';
   illumination?: number; // 0..100% (Dark -> Very Bright) for LDR/Photodiode
   temperature?: number; // deg C for LM35 / NTC
-  faultMode?: 'normal' | 'open' | 'short'; // For testing/challenges
+  faultMode?: ComponentFaultMode; // For testing/challenges/fault injection
   partNumber?: string;
   channel?: 'A' | 'B' | 'pos15' | 'neg15';
 }

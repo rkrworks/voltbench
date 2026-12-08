@@ -13,7 +13,10 @@ export const SchematicView: React.FC = () => {
   const { components, wires, activeExperimentId, simulation, selectComponent, selectedComponentId } =
     useLabStore();
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
-  const conn = buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY);
+  const conn = React.useMemo(
+    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY),
+    [components, wires]
+  );
 
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-bench-bg p-5">

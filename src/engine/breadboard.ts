@@ -102,6 +102,62 @@ export function getIntrinsicConnectedHoles(holeId: HoleId): HoleId[] {
 }
 
 /**
+ * Computes rotated relative pin offsets (dx, dy) for a component.
+ */
+export function getRotatedPinOffsets(
+  rotation: 0 | 90 | 180 | 270,
+  def: ComponentDefinition
+): { id: string; dx: number; dy: number }[] {
+  return def.pins.map((pin) => {
+    let dx = pin.dx;
+    let dy = pin.dy;
+    if (!def.isDip) {
+      if (rotation === 90) {
+        const tmp = dx;
+        dx = -dy;
+        dy = tmp;
+      } else if (rotation === 180) {
+        dx = -dx;
+        dy = -dy;
+      } else if (rotation === 270) {
+        const tmp = dx;
+        dx = dy;
+        dy = -tmp;
+      }
+    }
+    return { id: pin.id, dx, dy };
+  });
+}
+
+/**
+ * Clamps a component anchor (col, row) so every pin remains within the 63x10 breadboard
+ * without ever collapsing two distinct pins onto the same hole.
+ */
+export function clampComponentAnchor(
+  col: number,
+  row: number,
+  rotation: 0 | 90 | 180 | 270,
+  def: ComponentDefinition
+): { col: number; row: number } {
+  if (def.isDip) {
+    const maxDx = Math.max(0, ...def.pins.map((p) => p.dx));
+    return {
+      col: Math.max(1, Math.min(BREADBOARD_COLS - maxDx, col)),
+      row: 4,
+    };
+  }
+  const offsets = getRotatedPinOffsets(rotation, def);
+  const minDx = Math.min(0, ...offsets.map((o) => o.dx));
+  const maxDx = Math.max(0, ...offsets.map((o) => o.dx));
+  const minDy = Math.min(0, ...offsets.map((o) => o.dy));
+  const maxDy = Math.max(0, ...offsets.map((o) => o.dy));
+  return {
+    col: Math.max(1 - minDx, Math.min(BREADBOARD_COLS - maxDx, col)),
+    row: Math.max(0 - minDy, Math.min(9 - maxDy, row)),
+  };
+}
+
+/**
  * Computes rotated pin hole coordinates for a placed component.
  */
 export function getComponentPinHoles(
@@ -109,26 +165,10 @@ export function getComponentPinHoles(
   def: ComponentDefinition
 ): Record<string, HoleId> {
   const result: Record<string, HoleId> = {};
-  for (const pin of def.pins) {
-    let dx = pin.dx;
-    let dy = pin.dy;
-    if (!def.isDip) {
-      if (comp.rotation === 90) {
-        const tmp = dx;
-        dx = -dy;
-        dy = tmp;
-      } else if (comp.rotation === 180) {
-        dx = -dx;
-        dy = -dy;
-      } else if (comp.rotation === 270) {
-        const tmp = dx;
-        dx = dy;
-        dy = -tmp;
-      }
-    }
-    const col = Math.max(1, Math.min(BREADBOARD_COLS, comp.col + dx));
-    const row = Math.max(0, Math.min(9, comp.row + dy));
-    result[pin.id] = makeMainHoleId(col, row);
+  const offsets = getRotatedPinOffsets(comp.rotation, def);
+  const clamped = clampComponentAnchor(comp.col, comp.row, comp.rotation, def);
+  for (const off of offsets) {
+    result[off.id] = makeMainHoleId(clamped.col + off.dx, clamped.row + off.dy);
   }
   return result;
 }
@@ -239,16 +279,20 @@ export function buildBreadboardConnectivity(
     }
 
     if (comp.type === 'ground') {
-      const s = getIntrinsicStripKey(pinHoles['gnd']);
-      uf.union(s, gndList[0]);
-      groundRoots.add(s);
+      if (comp.props.faultMode !== 'open') {
+        const s = getIntrinsicStripKey(pinHoles['gnd']);
+        uf.union(s, gndList[0]);
+        groundRoots.add(s);
+      }
     } else if (comp.type === 'switch_spst' || comp.type === 'push_button') {
-      if (comp.props.closed) {
+      if (comp.props.faultMode !== 'open' && (comp.props.closed || comp.props.faultMode === 'short')) {
         uf.union(getIntrinsicStripKey(pinHoles['p1']), getIntrinsicStripKey(pinHoles['p2']));
       }
     } else if (comp.type === 'switch_spdt') {
-      const target = comp.props.spdtThrow === 'B' ? pinHoles['b'] : pinHoles['a'];
-      uf.union(getIntrinsicStripKey(pinHoles['com']), getIntrinsicStripKey(target));
+      if (comp.props.faultMode !== 'open') {
+        const target = comp.props.spdtThrow === 'B' ? pinHoles['b'] : pinHoles['a'];
+        uf.union(getIntrinsicStripKey(pinHoles['com']), getIntrinsicStripKey(target));
+      }
     }
   }
 

@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from 'react';
-import { BookOpen, Cpu, Search, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { BookOpen, Compass, Cpu, Search, X } from 'lucide-react';
 import { COMPONENT_LIBRARY } from '../../data/components';
 import { EXPERIMENTS } from '../../data/experiments';
 import { useLabStore } from '../../store/labStore';
@@ -12,11 +12,28 @@ export const CommandPalette: React.FC = () => {
     addComponent,
     runCheckCircuit,
     runAutoSweep,
+    setWorkspaceView,
   } = useLabStore();
   const [query, setQuery] = useState('');
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    if (commandPaletteOpen) {
+      setTimeout(() => inputRef.current?.focus(), 10);
+    }
+  }, [commandPaletteOpen]);
 
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
+    const workspaceItems = [
+      { id: 'ws-bench', group: 'Workspace', title: 'Open Breadboard Bench', subtitle: '2D / 3D / Schematic', onRun: () => setWorkspaceView('bench') },
+      { id: 'ws-nb', group: 'Workspace', title: 'Open Virtual Lab Notebook & PDF Report', subtitle: 'Feature 1', onRun: () => setWorkspaceView('notebook') },
+      { id: 'ws-flt', group: 'Workspace', title: 'Open Fault Injection & Troubleshooting Lab', subtitle: 'Feature 2', onRun: () => setWorkspaceView('faultlab') },
+      { id: 'ws-exp', group: 'Workspace', title: 'Open Component Characteristic Explorer', subtitle: 'Feature 3', onRun: () => setWorkspaceView('explorer') },
+      { id: 'ws-cmp', group: 'Workspace', title: 'Open Circuit Versioning & A/B Comparison', subtitle: 'Feature 4', onRun: () => setWorkspaceView('compare') },
+      { id: 'ws-prg', group: 'Workspace', title: 'Open Progress, Quizzes & Practical Exam', subtitle: 'Feature 5', onRun: () => setWorkspaceView('progress') },
+    ].filter((w) => !q || w.title.toLowerCase().includes(q) || w.subtitle.toLowerCase().includes(q));
+
     const expItems = EXPERIMENTS.filter(
       (e) =>
         !q ||
@@ -45,18 +62,27 @@ export const CommandPalette: React.FC = () => {
         group: 'Insert Component',
         title: `Insert ${c.name}`,
         subtitle: c.category,
-        onRun: () => addComponent(c.type, 22, c.isDip ? 4 : 2),
+        onRun: () => addComponent(c.type, 20, c.isDip ? 4 : 2, true),
       }));
 
-    return [...expItems.slice(0, 6), ...compItems];
-  }, [query, selectExperiment, addComponent]);
+    return [...workspaceItems.slice(0, 4), ...expItems.slice(0, 6), ...compItems];
+  }, [query, selectExperiment, addComponent, setWorkspaceView]);
 
   if (!commandPaletteOpen) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-20"
+      role="dialog"
+      aria-modal="true"
+      aria-label="VoltBench Command Palette"
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 pt-16 px-4"
       onClick={() => setCommandPaletteOpen(false)}
+      onKeyDown={(e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          setCommandPaletteOpen(false);
+        }
+      }}
     >
       <div
         className="w-full max-w-lg overflow-hidden rounded-frame border border-bench-border-strong bg-bench-surface shadow-2xl"
@@ -65,22 +91,24 @@ export const CommandPalette: React.FC = () => {
         <div className="flex items-center gap-2 border-b border-bench-border px-3 py-2.5">
           <Search className="h-4 w-4 text-bench-muted" />
           <input
-            autoFocus
+            ref={inputRef}
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump to CBIT experiment (1–13) or insert component..."
+            aria-label="Search experiments, components, or tools"
+            placeholder="Jump to CBIT experiment (1–13), tool, or component..."
             className="flex-1 bg-transparent text-sm text-bench-ink placeholder:text-bench-muted focus:outline-none"
           />
           <button
             onClick={() => setCommandPaletteOpen(false)}
+            aria-label="Close Command Palette"
             className="rounded-sharp p-1 text-bench-muted hover:text-bench-ink"
           >
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex gap-1.5 border-b border-bench-border bg-bench-panel px-3 py-1.5 text-[11px]">
+        <div className="flex flex-wrap gap-1.5 border-b border-bench-border bg-bench-panel px-3 py-1.5 text-[11px]">
           <button
             onClick={() => {
               runCheckCircuit();
@@ -102,27 +130,35 @@ export const CommandPalette: React.FC = () => {
         </div>
 
         <div className="max-h-72 overflow-y-auto p-1.5">
-          {results.map((item) => (
-            <button
-              key={item.id}
-              onClick={() => {
-                item.onRun();
-                setCommandPaletteOpen(false);
-                setQuery('');
-              }}
-              className="flex w-full items-center justify-between rounded-sharp px-2.5 py-2 text-left text-xs hover:bg-bench-elevated"
-            >
-              <span className="flex items-center gap-2 text-bench-ink">
-                {item.group === 'Experiments' ? (
-                  <BookOpen className="h-3.5 w-3.5 text-bench-accent" />
-                ) : (
-                  <Cpu className="h-3.5 w-3.5 text-bench-amber" />
-                )}
-                <span className="font-medium">{item.title}</span>
-              </span>
-              <span className="font-mono text-[10px] text-bench-muted">{item.subtitle}</span>
-            </button>
-          ))}
+          {results.length === 0 ? (
+            <div className="p-4 text-center text-xs text-bench-muted">
+              No matching experiments, tools, or components.
+            </div>
+          ) : (
+            results.map((item) => (
+              <button
+                key={item.id}
+                onClick={() => {
+                  item.onRun();
+                  setCommandPaletteOpen(false);
+                  setQuery('');
+                }}
+                className="flex w-full items-center justify-between rounded-sharp px-2.5 py-2 text-left text-xs hover:bg-bench-elevated"
+              >
+                <span className="flex items-center gap-2 text-bench-ink">
+                  {item.group === 'Workspace' ? (
+                    <Compass className="h-3.5 w-3.5 text-bench-accent" />
+                  ) : item.group === 'Experiments' ? (
+                    <BookOpen className="h-3.5 w-3.5 text-bench-accent" />
+                  ) : (
+                    <Cpu className="h-3.5 w-3.5 text-bench-amber" />
+                  )}
+                  <span className="font-medium">{item.title}</span>
+                </span>
+                <span className="font-mono text-[10px] text-bench-muted">{item.subtitle}</span>
+              </button>
+            ))
+          )}
         </div>
       </div>
     </div>

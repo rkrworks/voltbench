@@ -1,6 +1,26 @@
 import { create } from 'zustand';
 import { COMPONENT_LIBRARY } from '../data/components';
 import { EXPERIMENTS } from '../data/experiments';
+import { EXPERIMENT_QUIZZES } from '../data/quizzes';
+import { clampComponentAnchor } from '../engine/breadboard';
+import {
+  ActiveFaultSession,
+  buildFaultPreset,
+  FAULT_SCENARIOS,
+  FaultCategoryId,
+  FaultDifficulty,
+  gradeFaultDiagnosis,
+  pickRandomFaultScenario,
+} from '../engine/faultLab';
+import { createNotebookSnapshot, NotebookSession } from '../engine/notebook';
+import {
+  createDefaultProgress,
+  evaluatePracticalExam,
+  PracticalExamAttempt,
+  PRACTICAL_EXAM_POOL,
+  PracticalExamSpec,
+  StudentProgressState,
+} from '../engine/progress';
 import { getLdrResistance, runCircuitSimulation } from '../engine/solver';
 import {
   ComponentProperties,
@@ -23,6 +43,11 @@ import {
   WorkMode,
 } from '../engine/types';
 import { CHALLENGES, VerificationReport, verifyExperimentCircuit } from '../engine/verifier';
+import {
+  CircuitVersion,
+  parseImportedCircuitJson,
+  serializeCircuitExport,
+} from '../engine/versioning';
 
 export type ActiveTool =
   | 'select'
@@ -32,6 +57,14 @@ export type ActiveTool =
   | 'scope_ch1'
   | 'scope_ch2';
 
+export type WorkspaceView =
+  | 'bench'
+  | 'notebook'
+  | 'faultlab'
+  | 'explorer'
+  | 'compare'
+  | 'progress';
+
 export interface SavedCircuit {
   id: string;
   name: string;
@@ -39,6 +72,11 @@ export interface SavedCircuit {
   experimentId: string;
   components: PlacedComponent[];
   wires: Wire[];
+  psu?: PowerSupplyState;
+  fg?: FunctionGeneratorState;
+  dmm?: DmmState;
+  scope?: OscilloscopeState;
+  myrio?: MyRioState;
 }
 
 export interface ToastItem {
@@ -50,6 +88,12 @@ export interface ToastItem {
 interface CircuitSnapshot {
   components: PlacedComponent[];
   wires: Wire[];
+}
+
+export interface ActiveExamSession {
+  spec: PracticalExamSpec;
+  startedAt: number;
+  result: PracticalExamAttempt | null;
 }
 
 const DEFAULT_PSU: PowerSupplyState = {
@@ -103,18 +147,46 @@ const DEFAULT_MYRIO: MyRioState = {
 
 const STORAGE_SAVED_KEY = 'voltbench_saved_circuits_v1';
 const STORAGE_THEME_KEY = 'voltbench_theme_v1';
+const STORAGE_OBS_KEY = 'voltbench_observations_v1';
+const STORAGE_NOTEBOOK_KEY = 'voltbench_notebook_sessions_v1';
+const STORAGE_NOTES_KEY = 'voltbench_notebook_notes_v1';
+const STORAGE_VERSIONS_KEY = 'voltbench_circuit_versions_v1';
+const STORAGE_PROGRESS_KEY = 'voltbench_progress_v1';
+const STORAGE_CHALLENGES_KEY = 'voltbench_completed_challenges_v1';
+const STORAGE_PANELS_KEY = 'voltbench_panel_sizes_v1';
 
-function loadSavedCircuits(): SavedCircuit[] {
+function safeLoadJson<T>(key: string, fallback: T): T {
   try {
-    const raw = localStorage.getItem(STORAGE_SAVED_KEY);
-    return raw ? JSON.parse(raw) : [];
+    if (typeof localStorage === 'undefined') return fallback;
+    const raw = localStorage.getItem(key);
+    return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
-    return [];
+    return fallback;
+  }
+}
+
+function safeSaveJson(
+  key: string,
+  value: unknown,
+  onError?: (msg: string) => void
+): boolean {
+  try {
+    if (typeof localStorage === 'undefined') return false;
+    localStorage.setItem(key, JSON.stringify(value));
+    return true;
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === 'QuotaExceededError'
+        ? 'Browser storage quota exceeded. Export or delete older saved sessions.'
+        : 'Unable to persist data to browser storage.';
+    onError?.(msg);
+    return false;
   }
 }
 
 function loadSavedTheme(): ThemeMode {
   try {
+    if (typeof localStorage === 'undefined') return 'dark';
     const t = localStorage.getItem(STORAGE_THEME_KEY) as ThemeMode | null;
     if (t === 'light' || t === 'dark' || t === 'system') return t;
   } catch {
@@ -127,7 +199,6 @@ function uid(prefix: string): string {
   return `${prefix}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
-// Start with Experiment 3 (Si & Zener V-I Characteristics) loaded so students immediately see a live working circuit
 const INITIAL_EXP = EXPERIMENTS[2];
 
 function buildInitialInstruments(preset: ExperimentPreset) {
@@ -150,12 +221,14 @@ const initSim = runCircuitSimulation({
 interface LabState {
   // Layout & Theme
   theme: ThemeMode;
+  workspaceView: WorkspaceView;
   viewMode: ViewMode;
   workMode: WorkMode;
   currentFlowMode: CurrentFlowMode;
   leftSidebarOpen: boolean;
   rightSidebarOpen: boolean;
   bottomPanelOpen: boolean;
+  panelSizes: { leftWidth: number; rightWidth: number; bottomHeight: number };
   leftTab: 'experiments' | 'components' | 'saved';
   rightTab: 'instruments' | 'inspector' | 'manual';
   bottomTab: 'observations' | 'graphs' | 'console';
@@ -201,14 +274,30 @@ interface LabState {
   savedCircuits: SavedCircuit[];
   toasts: ToastItem[];
 
+  // Feature 1: Lab Notebook
+  notebookSessions: NotebookSession[];
+  notebookNotes: Record<string, { studentName: string; rollNumber: string; notes: string; customResult: string }>;
+
+  // Feature 2: Fault Injection Lab
+  activeFaultSession: ActiveFaultSession | null;
+
+  // Feature 4: Circuit Versioning & A/B Comparison
+  circuitVersions: CircuitVersion[];
+
+  // Feature 5: Personal Progress, Quizzes & Practical Exam
+  progress: StudentProgressState;
+  activeExam: ActiveExamSession | null;
+
   // Actions
   setTheme: (t: ThemeMode) => void;
+  setWorkspaceView: (v: WorkspaceView) => void;
   setViewMode: (v: ViewMode) => void;
   setWorkMode: (m: WorkMode) => void;
   setCurrentFlowMode: (m: CurrentFlowMode) => void;
   setLeftSidebarOpen: (v: boolean) => void;
   setRightSidebarOpen: (v: boolean) => void;
   setBottomPanelOpen: (v: boolean) => void;
+  setPanelSizes: (patch: Partial<{ leftWidth: number; rightWidth: number; bottomHeight: number }>) => void;
   setLeftTab: (t: 'experiments' | 'components' | 'saved') => void;
   setRightTab: (t: 'instruments' | 'inspector' | 'manual') => void;
   setBottomTab: (t: 'observations' | 'graphs' | 'console') => void;
@@ -230,8 +319,9 @@ interface LabState {
   selectComponent: (id: string | null) => void;
   selectWire: (id: string | null) => void;
 
-  addComponent: (type: ComponentType, col: number, row: number) => void;
-  moveComponent: (id: string, col: number, row: number) => void;
+  addComponent: (type: ComponentType, col: number, row: number, autoOffset?: boolean) => void;
+  beginComponentDrag: () => void;
+  moveComponent: (id: string, col: number, row: number, skipHistory?: boolean) => void;
   rotateComponent: (id: string) => void;
   updateComponentProps: (id: string, patch: Partial<ComponentProperties>) => void;
   removeComponent: (id: string) => void;
@@ -252,12 +342,40 @@ interface LabState {
   runCheckCircuit: () => void;
   recordCurrentObservation: () => void;
   runAutoSweep: () => void;
+  updateObservationCell: (expId: string, rowId: string, key: string, value: string | number) => void;
   deleteObservationRow: (expId: string, rowId: string) => void;
   clearObservations: (expId: string) => void;
 
   saveCurrentCircuit: (name: string) => void;
   loadSavedCircuit: (id: string) => void;
   deleteSavedCircuit: (id: string) => void;
+  exportActiveCircuitJson: (name?: string) => string;
+  importCircuitJson: (raw: string) => boolean;
+
+  // Feature 1 Actions
+  setNotebookNote: (expId: string, patch: Partial<{ studentName: string; rollNumber: string; notes: string; customResult: string }>) => void;
+  saveNotebookSession: (title?: string) => void;
+  restoreNotebookSession: (sessionId: string) => void;
+  deleteNotebookSession: (sessionId: string) => void;
+
+  // Feature 2 Actions
+  startFaultScenario: (scenarioId?: string, difficulty?: FaultDifficulty) => void;
+  requestFaultHint: () => void;
+  submitFaultDiagnosis: (componentId: string, category: FaultCategoryId) => void;
+  revealAndRepairFault: () => void;
+  exitFaultLab: () => void;
+
+  // Feature 4 Actions
+  saveCircuitVersion: (name: string, notes?: string) => void;
+  restoreCircuitVersion: (versionId: string) => void;
+  deleteCircuitVersion: (versionId: string) => void;
+
+  // Feature 5 Actions
+  answerQuizQuestion: (questionId: string, optionIndex: number) => void;
+  recordStudySeconds: (seconds: number) => void;
+  startPracticalExam: (specId?: string) => void;
+  submitPracticalExam: (studentMetricValue: number) => void;
+  exitPracticalExam: () => void;
 
   pushToast: (type: ToastItem['type'], message: string) => void;
   dismissToast: (id: string) => void;
@@ -285,14 +403,41 @@ export const useLabStore = create<LabState>((set, get) => {
     return [...s.past.slice(-29), snap];
   };
 
+  const persistProgress = (nextProgress: StudentProgressState) => {
+    set({ progress: nextProgress });
+    safeSaveJson(STORAGE_PROGRESS_KEY, nextProgress);
+  };
+
+  const markTodayActive = (p: StudentProgressState): string[] => {
+    const today = new Date().toISOString().slice(0, 10);
+    return p.activeDates.includes(today) ? p.activeDates : [...p.activeDates, today];
+  };
+
+  const initialProgress = (() => {
+    const loaded = safeLoadJson<StudentProgressState | null>(STORAGE_PROGRESS_KEY, null);
+    if (!loaded || !loaded.experiments) return createDefaultProgress();
+    const base = createDefaultProgress();
+    return {
+      ...base,
+      ...loaded,
+      experiments: { ...base.experiments, ...loaded.experiments },
+    };
+  })();
+
   return {
     theme: loadSavedTheme(),
+    workspaceView: 'bench',
     viewMode: '2d',
     workMode: 'guided',
     currentFlowMode: 'conventional',
     leftSidebarOpen: true,
     rightSidebarOpen: true,
     bottomPanelOpen: true,
+    panelSizes: safeLoadJson(STORAGE_PANELS_KEY, {
+      leftWidth: 256,
+      rightWidth: 320,
+      bottomHeight: 224,
+    }),
     leftTab: 'experiments',
     rightTab: 'instruments',
     bottomTab: 'observations',
@@ -303,7 +448,7 @@ export const useLabStore = create<LabState>((set, get) => {
     activeAltPreset: false,
     guidedStepIndex: 0,
     activeChallengeId: null,
-    completedChallenges: [],
+    completedChallenges: safeLoadJson<string[]>(STORAGE_CHALLENGES_KEY, []),
     challengeResult: null,
 
     components: JSON.parse(JSON.stringify(INITIAL_EXP.preset.components)),
@@ -323,24 +468,38 @@ export const useLabStore = create<LabState>((set, get) => {
     simulation: initSim,
     verification: null,
 
-    observations: {},
-    savedCircuits: loadSavedCircuits(),
+    observations: safeLoadJson<Record<string, ObservationRow[]>>(STORAGE_OBS_KEY, {}),
+    savedCircuits: safeLoadJson<SavedCircuit[]>(STORAGE_SAVED_KEY, []),
     toasts: [],
+
+    notebookSessions: safeLoadJson<NotebookSession[]>(STORAGE_NOTEBOOK_KEY, []),
+    notebookNotes: safeLoadJson(STORAGE_NOTES_KEY, {}),
+
+    activeFaultSession: null,
+    circuitVersions: safeLoadJson<CircuitVersion[]>(STORAGE_VERSIONS_KEY, []),
+    progress: initialProgress,
+    activeExam: null,
 
     setTheme: (theme) => {
       try {
         localStorage.setItem(STORAGE_THEME_KEY, theme);
       } catch {
-        // ignore
+        // ignore theme storage error
       }
       set({ theme });
     },
+    setWorkspaceView: (workspaceView) => set({ workspaceView }),
     setViewMode: (viewMode) => set({ viewMode }),
     setWorkMode: (workMode) => set({ workMode }),
     setCurrentFlowMode: (currentFlowMode) => set({ currentFlowMode }),
     setLeftSidebarOpen: (leftSidebarOpen) => set({ leftSidebarOpen }),
     setRightSidebarOpen: (rightSidebarOpen) => set({ rightSidebarOpen }),
     setBottomPanelOpen: (bottomPanelOpen) => set({ bottomPanelOpen }),
+    setPanelSizes: (patch) => {
+      const next = { ...get().panelSizes, ...patch };
+      set({ panelSizes: next });
+      safeSaveJson(STORAGE_PANELS_KEY, next);
+    },
     setLeftTab: (leftTab) => set({ leftTab }),
     setRightTab: (rightTab) => set({ rightTab }),
     setBottomTab: (bottomTab) => set({ bottomTab }),
@@ -349,29 +508,63 @@ export const useLabStore = create<LabState>((set, get) => {
     setShowVoltageOverlay: (showVoltageOverlay) => set({ showVoltageOverlay }),
 
     selectExperiment: (expId, loadPreset = true, useAlt = false) => {
+      const s = get();
+      if (s.activeExam && !s.activeExam.result) {
+        s.pushToast('warning', 'Practical Exam is active — submit or exit the exam before switching labs.');
+        return;
+      }
       const exp = EXPERIMENTS.find((e) => e.id === expId);
       if (!exp) return;
       const preset = useAlt && exp.altPreset ? exp.altPreset : exp.preset;
       if (!loadPreset) {
-        set({ activeExperimentId: expId, activeChallengeId: null, guidedStepIndex: 0, verification: null });
+        set({
+          activeExperimentId: expId,
+          activeChallengeId: null,
+          activeFaultSession: null,
+          guidedStepIndex: 0,
+          verification: null,
+          workspaceView: 'bench',
+        });
         return;
       }
       const inst = buildInitialInstruments(preset);
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(preset.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(preset.wires));
       const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+
+      const entry = s.progress.experiments[expId];
+      if (entry) {
+        persistProgress({
+          ...s.progress,
+          activeDates: markTodayActive(s.progress),
+          experiments: {
+            ...s.progress.experiments,
+            [expId]: {
+              ...entry,
+              status: entry.status === 'not_started' ? 'attempted' : entry.status,
+              attempts: entry.attempts + 1,
+              lastPracticedAt: new Date().toISOString(),
+            },
+          },
+        });
+      }
+
       set({
         activeExperimentId: expId,
         activeAltPreset: useAlt && Boolean(exp.altPreset),
         activeChallengeId: null,
+        activeFaultSession: null,
         challengeResult: null,
         guidedStepIndex: 0,
+        past: [],
+        future: [],
         components,
         wires,
         selectedComponentId: null,
         selectedWireId: null,
         pendingWireStart: null,
         verification: null,
+        workspaceView: 'bench',
         ...inst,
         simulation,
       });
@@ -380,6 +573,10 @@ export const useLabStore = create<LabState>((set, get) => {
 
     loadCurrentExperimentPreset: (useAlt = false) => {
       const s = get();
+      if (s.activeExam && !s.activeExam.result) {
+        s.pushToast('warning', 'Reference presets are disabled during a Practical Examination.');
+        return;
+      }
       s.selectExperiment(s.activeExperimentId, true, useAlt);
     },
 
@@ -396,6 +593,7 @@ export const useLabStore = create<LabState>((set, get) => {
         selectedWireId: null,
         pendingWireStart: null,
         verification: null,
+        activeFaultSession: null,
         simulation,
       });
       s.pushToast('info', 'Breadboard cleared. Drag components from the library to build independently.');
@@ -411,9 +609,13 @@ export const useLabStore = create<LabState>((set, get) => {
       const wires: Wire[] = JSON.parse(JSON.stringify(ch.starterPreset.wires));
       const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
       set({
+        workspaceView: 'bench',
         workMode: 'challenge',
         activeChallengeId: challengeId,
+        activeFaultSession: null,
         challengeResult: null,
+        past: [],
+        future: [],
         components,
         wires,
         selectedComponentId: null,
@@ -433,6 +635,9 @@ export const useLabStore = create<LabState>((set, get) => {
       const completed = res.passed
         ? Array.from(new Set([...s.completedChallenges, ch.id]))
         : s.completedChallenges;
+      if (res.passed) {
+        safeSaveJson(STORAGE_CHALLENGES_KEY, completed);
+      }
       set({ challengeResult: res, completedChallenges: completed });
       s.pushToast(res.passed ? 'success' : 'warning', res.feedback);
     },
@@ -448,7 +653,7 @@ export const useLabStore = create<LabState>((set, get) => {
       })),
     selectWire: (id) => set({ selectedWireId: id, selectedComponentId: null }),
 
-    addComponent: (type, col, row) => {
+    addComponent: (type, col, row, autoOffset = false) => {
       const s = get();
       const def = COMPONENT_LIBRARY[type];
       if (!def) return;
@@ -475,14 +680,23 @@ export const useLabStore = create<LabState>((set, get) => {
         ground: 'GND',
       };
       const label = `${prefixMap[type] ?? def.shortName}${count}`;
-      const clampedRow = def.isDip ? 4 : Math.max(0, Math.min(9, row));
-      const clampedCol = Math.max(1, Math.min(58, col));
+      let targetCol = col;
+      const targetRow = row;
+      if (autoOffset) {
+        while (
+          s.components.some((c) => c.col === targetCol && (def.isDip ? c.row === 4 : c.row === targetRow)) &&
+          targetCol < 55
+        ) {
+          targetCol += 5;
+        }
+      }
+      const clamped = clampComponentAnchor(targetCol, targetRow, 0, def);
       const newComp: PlacedComponent = {
         id: uid('c'),
         type,
         label,
-        col: clampedCol,
-        row: clampedRow,
+        col: clamped.col,
+        row: clamped.row,
         rotation: 0,
         props: { ...def.defaultProps },
       };
@@ -498,29 +712,39 @@ export const useLabStore = create<LabState>((set, get) => {
       });
     },
 
-    moveComponent: (id, col, row) => {
+    beginComponentDrag: () => {
+      const past = pushHistory();
+      set({ past, future: [] });
+    },
+
+    moveComponent: (id, col, row, skipHistory = false) => {
       const s = get();
       const target = s.components.find((c) => c.id === id);
       if (!target) return;
       const def = COMPONENT_LIBRARY[target.type];
-      const clampedRow = def?.isDip ? 4 : Math.max(0, Math.min(9, row));
-      const clampedCol = Math.max(1, Math.min(60, col));
-      if (target.col === clampedCol && target.row === clampedRow) return;
-      const past = pushHistory();
+      if (!def) return;
+      const clamped = clampComponentAnchor(col, row, target.rotation, def);
+      if (target.col === clamped.col && target.row === clamped.row) return;
+      const past = skipHistory ? s.past : pushHistory();
+      const future = skipHistory ? s.future : [];
       const components = s.components.map((c) =>
-        c.id === id ? { ...c, col: clampedCol, row: clampedRow } : c
+        c.id === id ? { ...c, col: clamped.col, row: clamped.row } : c
       );
       const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-      set({ past, future: [], components, simulation });
+      set({ past, future, components, simulation });
     },
 
     rotateComponent: (id) => {
       const s = get();
       const target = s.components.find((c) => c.id === id);
       if (!target || COMPONENT_LIBRARY[target.type]?.isDip) return;
+      const def = COMPONENT_LIBRARY[target.type];
       const past = pushHistory();
       const nextRot = ((target.rotation + 90) % 360) as 0 | 90 | 180 | 270;
-      const components = s.components.map((c) => (c.id === id ? { ...c, rotation: nextRot } : c));
+      const clamped = clampComponentAnchor(target.col, target.row, nextRot, def);
+      const components = s.components.map((c) =>
+        c.id === id ? { ...c, rotation: nextRot, col: clamped.col, row: clamped.row } : c
+      );
       const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({ past, future: [], components, simulation });
     },
@@ -550,36 +774,45 @@ export const useLabStore = create<LabState>((set, get) => {
 
     handleHoleClick: (hole) => {
       const s = get();
+      const bumpFaultMeasure = () =>
+        s.activeFaultSession && !s.activeFaultSession.submitted
+          ? {
+              activeFaultSession: {
+                ...s.activeFaultSession,
+                measurementsUsed: s.activeFaultSession.measurementsUsed + 1,
+              },
+            }
+          : {};
+
       if (s.activeTool === 'probe_red') {
         const dmm = { ...s.dmm, redProbe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
-        set({ dmm, simulation, activeTool: 'select' });
+        set({ dmm, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'DMM Red (+) probe placed.');
         return;
       }
       if (s.activeTool === 'probe_black') {
         const dmm = { ...s.dmm, blackProbe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
-        set({ dmm, simulation, activeTool: 'select' });
+        set({ dmm, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'DMM Black (−) probe placed.');
         return;
       }
       if (s.activeTool === 'scope_ch1') {
         const scope = { ...s.scope, enabled: true, ch1Probe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
-        set({ scope, simulation, activeTool: 'select' });
+        set({ scope, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'CRO CH1 probe attached.');
         return;
       }
       if (s.activeTool === 'scope_ch2') {
         const scope = { ...s.scope, enabled: true, ch2Probe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
-        set({ scope, simulation, activeTool: 'select' });
+        set({ scope, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'CRO CH2 probe attached.');
         return;
       }
 
-      // Wire tool or quick-wire click
       if (s.activeTool === 'wire' || s.pendingWireStart) {
         if (!s.pendingWireStart) {
           set({ pendingWireStart: hole });
@@ -670,7 +903,16 @@ export const useLabStore = create<LabState>((set, get) => {
       const s = get();
       const dmm = { ...s.dmm, ...patch };
       const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
-      set({ dmm, simulation });
+      const faultUpdate =
+        s.activeFaultSession && !s.activeFaultSession.submitted && patch.mode && patch.mode !== s.dmm.mode
+          ? {
+              activeFaultSession: {
+                ...s.activeFaultSession,
+                measurementsUsed: s.activeFaultSession.measurementsUsed + 1,
+              },
+            }
+          : {};
+      set({ dmm, simulation, ...faultUpdate });
     },
 
     updateScope: (patch) => {
@@ -692,6 +934,33 @@ export const useLabStore = create<LabState>((set, get) => {
       const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
       if (!exp) return;
       const report = verifyExperimentCircuit(exp, s.components, s.wires, s.simulation);
+
+      const entry = s.progress.experiments[exp.id];
+      if (entry) {
+        const nextScore = Math.max(entry.bestVerificationScore, report.score);
+        const nextStatus =
+          report.passed
+            ? entry.observationsRecorded > 0
+              ? 'completed'
+              : 'verified'
+            : entry.status === 'not_started'
+              ? 'attempted'
+              : entry.status;
+        persistProgress({
+          ...s.progress,
+          activeDates: markTodayActive(s.progress),
+          experiments: {
+            ...s.progress.experiments,
+            [exp.id]: {
+              ...entry,
+              bestVerificationScore: nextScore,
+              status: nextStatus,
+              lastPracticedAt: new Date().toISOString(),
+            },
+          },
+        });
+      }
+
       set({ verification: report, rightTab: 'manual', rightSidebarOpen: true });
       s.pushToast(report.passed ? 'success' : 'error', report.summary);
     },
@@ -727,7 +996,7 @@ export const useLabStore = create<LabState>((set, get) => {
           vs: Number(s.psu.chAVoltage.toFixed(2)),
           vd: Number(vd.toFixed(3)),
           id_ma: Number(idMa.toFixed(3)),
-          r_static: idMa > 0.005 ? Number(((vd / (idMa / 1000))).toFixed(1)) : '∞',
+          r_static: idMa > 0.005 ? Number((vd / (idMa / 1000)).toFixed(1)) : '∞',
         };
       } else if (exp.id === 'exp-4') {
         const vr = s.components.find((c) => c.type === 'variable_resistor');
@@ -788,8 +1057,14 @@ export const useLabStore = create<LabState>((set, get) => {
       } else if (exp.id === 'exp-10') {
         const u1 = s.components.find((c) => c.type === 'opamp_741');
         const vo = u1 ? sim.components[u1.id]?.pinVoltages['p6'] ?? 0 : 0;
+        const rf = s.components.find((c) => c.id === 'c-rf')?.props.resistance ?? 10000;
+        const rin = s.components.find((c) => c.id === 'c-rin')?.props.resistance ?? 1000;
+        const r1 = s.components.find((c) => c.id === 'c-r1')?.props.resistance ?? 1000;
+        const r2 = s.components.find((c) => c.id === 'c-r2')?.props.resistance ?? 1000;
         const vin = s.psu.chAVoltage;
-        const vth = -10 * vin;
+        const vth = s.activeAltPreset
+          ? -rf * (s.psu.chAVoltage / r1 + s.psu.chBVoltage / r2)
+          : -(rf / rin) * vin;
         const err = Math.abs(vth) > 0.01 ? (Math.abs(vo - vth) / Math.abs(vth)) * 100 : 0;
         values = {
           vin: Number(vin.toFixed(2)),
@@ -826,8 +1101,28 @@ export const useLabStore = create<LabState>((set, get) => {
 
       const row: ObservationRow = { id: uid('obs'), values };
       const existing = s.observations[exp.id] ?? [];
+      const nextObs = { ...s.observations, [exp.id]: [...existing, row] };
+      safeSaveJson(STORAGE_OBS_KEY, nextObs);
+
+      const entry = s.progress.experiments[exp.id];
+      if (entry) {
+        persistProgress({
+          ...s.progress,
+          activeDates: markTodayActive(s.progress),
+          experiments: {
+            ...s.progress.experiments,
+            [exp.id]: {
+              ...entry,
+              observationsRecorded: existing.length + 1,
+              status: entry.bestVerificationScore >= 70 ? 'completed' : 'attempted',
+              lastPracticedAt: new Date().toISOString(),
+            },
+          },
+        });
+      }
+
       set({
-        observations: { ...s.observations, [exp.id]: [...existing, row] },
+        observations: nextObs,
         bottomPanelOpen: true,
       });
       s.pushToast('success', `Recorded reading #${existing.length + 1} from live simulation.`);
@@ -866,13 +1161,15 @@ export const useLabStore = create<LabState>((set, get) => {
           });
         }
       } else if (exp.id === 'exp-4') {
+        const cap = s.components.find((c) => c.type === 'capacitor_ceramic');
+        const cVal = cap?.props.capacitance ?? 1e-7;
         const rSteps = [500, 1000, 1600, 2200, 4700, 8200];
         for (const rVal of rSteps) {
           const comps = s.components.map((c) =>
             c.type === 'variable_resistor' ? { ...c, props: { ...c.props, resistance: rVal } } : c
           );
           const sim = runPoint(comps, s.psu, { ...s.fg, enabled: true });
-          const phiTh = (Math.atan(2 * Math.PI * s.fg.frequency * rVal * 1e-7) * 180) / Math.PI;
+          const phiTh = (Math.atan(2 * Math.PI * s.fg.frequency * rVal * cVal) * 180) / Math.PI;
           const phiPrac = sim.scope.phaseShiftDeg;
           const err = phiTh > 0.1 ? (Math.abs(phiPrac - phiTh) / phiTh) * 100 : 0;
           rows.push({
@@ -956,19 +1253,25 @@ export const useLabStore = create<LabState>((set, get) => {
           });
         }
       } else if (exp.id === 'exp-10') {
+        const rf = s.components.find((c) => c.id === 'c-rf')?.props.resistance ?? 10000;
+        const rin = s.components.find((c) => c.id === 'c-rin')?.props.resistance ?? 1000;
+        const r1 = s.components.find((c) => c.id === 'c-r1')?.props.resistance ?? 1000;
+        const r2 = s.components.find((c) => c.id === 'c-r2')?.props.resistance ?? 1000;
         const vinSteps = [0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.5];
         for (const vin of vinSteps) {
           const sim = runPoint(s.components, { ...s.psu, enabled: true, chAVoltage: vin, dualRailEnabled: true }, s.fg);
           const u1 = s.components.find((c) => c.type === 'opamp_741');
           const vo = u1 ? sim.components[u1.id]?.pinVoltages['p6'] ?? 0 : 0;
-          const vth = -10 * vin;
+          const vth = s.activeAltPreset
+            ? -rf * (vin / r1 + s.psu.chBVoltage / r2)
+            : -(rf / rin) * vin;
           rows.push({
             id: uid('obs'),
             values: {
               vin,
               vout_th: Number(vth.toFixed(2)),
               vout_prac: Number(vo.toFixed(2)),
-              err: Number(((Math.abs(vo - vth) / Math.abs(vth)) * 100).toFixed(2)),
+              err: Number((Math.abs(vth) > 0.01 ? (Math.abs(vo - vth) / Math.abs(vth)) * 100 : 0).toFixed(2)),
             },
           });
         }
@@ -1012,26 +1315,59 @@ export const useLabStore = create<LabState>((set, get) => {
         return;
       }
 
+      const nextObs = { ...s.observations, [exp.id]: rows };
+      safeSaveJson(STORAGE_OBS_KEY, nextObs);
+      const entry = s.progress.experiments[exp.id];
+      if (entry) {
+        persistProgress({
+          ...s.progress,
+          activeDates: markTodayActive(s.progress),
+          experiments: {
+            ...s.progress.experiments,
+            [exp.id]: {
+              ...entry,
+              observationsRecorded: rows.length,
+              status: entry.bestVerificationScore >= 70 ? 'completed' : 'attempted',
+              lastPracticedAt: new Date().toISOString(),
+            },
+          },
+        });
+      }
+
       set({
-        observations: { ...s.observations, [exp.id]: rows },
+        observations: nextObs,
         bottomPanelOpen: true,
         bottomTab: 'graphs',
       });
       s.pushToast('success', `Generated ${rows.length} live simulated readings & updated plot.`);
     },
 
-    deleteObservationRow: (expId, rowId) =>
-      set((s) => ({
-        observations: {
-          ...s.observations,
-          [expId]: (s.observations[expId] ?? []).filter((r) => r.id !== rowId),
-        },
-      })),
+    updateObservationCell: (expId, rowId, key, value) => {
+      const s = get();
+      const nextRows = (s.observations[expId] ?? []).map((r) =>
+        r.id === rowId ? { ...r, values: { ...r.values, [key]: value } } : r
+      );
+      const nextObs = { ...s.observations, [expId]: nextRows };
+      safeSaveJson(STORAGE_OBS_KEY, nextObs);
+      set({ observations: nextObs });
+    },
 
-    clearObservations: (expId) =>
-      set((s) => ({
-        observations: { ...s.observations, [expId]: [] },
-      })),
+    deleteObservationRow: (expId, rowId) => {
+      const s = get();
+      const nextObs = {
+        ...s.observations,
+        [expId]: (s.observations[expId] ?? []).filter((r) => r.id !== rowId),
+      };
+      safeSaveJson(STORAGE_OBS_KEY, nextObs);
+      set({ observations: nextObs });
+    },
+
+    clearObservations: (expId) => {
+      const s = get();
+      const nextObs = { ...s.observations, [expId]: [] };
+      safeSaveJson(STORAGE_OBS_KEY, nextObs);
+      set({ observations: nextObs });
+    },
 
     saveCurrentCircuit: (name) => {
       const s = get();
@@ -1042,15 +1378,16 @@ export const useLabStore = create<LabState>((set, get) => {
         experimentId: s.activeExperimentId,
         components: JSON.parse(JSON.stringify(s.components)),
         wires: JSON.parse(JSON.stringify(s.wires)),
+        psu: { ...s.psu },
+        fg: { ...s.fg },
+        dmm: { ...s.dmm },
+        scope: { ...s.scope },
+        myrio: { ...s.myrio },
       };
       const next = [item, ...s.savedCircuits];
-      try {
-        localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
+      const ok = safeSaveJson(STORAGE_SAVED_KEY, next, (m) => s.pushToast('error', m));
       set({ savedCircuits: next });
-      s.pushToast('success', `Saved circuit "${item.name}".`);
+      if (ok) s.pushToast('success', `Saved circuit "${item.name}".`);
     },
 
     loadSavedCircuit: (id) => {
@@ -1060,16 +1397,28 @@ export const useLabStore = create<LabState>((set, get) => {
       const past = pushHistory();
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(item.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(item.wires));
-      const simulation = recompute(components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const psu = item.psu ? { ...DEFAULT_PSU, ...item.psu } : s.psu;
+      const fg = item.fg ? { ...DEFAULT_FG, ...item.fg } : s.fg;
+      const dmm = item.dmm ? { ...DEFAULT_DMM, ...item.dmm } : s.dmm;
+      const scope = item.scope ? { ...DEFAULT_SCOPE, ...item.scope } : s.scope;
+      const myrio = item.myrio ? { ...DEFAULT_MYRIO, ...item.myrio } : s.myrio;
+      const simulation = recompute(components, wires, psu, fg, dmm, scope, myrio);
       set({
         past,
         future: [],
         activeExperimentId: item.experimentId,
         components,
         wires,
+        psu,
+        fg,
+        dmm,
+        scope,
+        myrio,
+        verification: null,
         selectedComponentId: null,
         selectedWireId: null,
         simulation,
+        workspaceView: 'bench',
       });
       s.pushToast('info', `Loaded saved circuit "${item.name}".`);
     },
@@ -1077,20 +1426,444 @@ export const useLabStore = create<LabState>((set, get) => {
     deleteSavedCircuit: (id) => {
       const s = get();
       const next = s.savedCircuits.filter((c) => c.id !== id);
-      try {
-        localStorage.setItem(STORAGE_SAVED_KEY, JSON.stringify(next));
-      } catch {
-        // ignore
-      }
+      safeSaveJson(STORAGE_SAVED_KEY, next, (m) => s.pushToast('error', m));
       set({ savedCircuits: next });
     },
+
+    exportActiveCircuitJson: (name) => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      return serializeCircuitExport({
+        name: name?.trim() || `Exp ${exp?.number ?? 'Lab'} Circuit`,
+        experimentId: s.activeExperimentId,
+        components: s.components,
+        wires: s.wires,
+        psu: s.psu,
+        fg: s.fg,
+        dmm: s.dmm,
+        scope: s.scope,
+        myrio: s.myrio,
+      });
+    },
+
+    importCircuitJson: (raw) => {
+      const s = get();
+      const parsed = parseImportedCircuitJson(raw);
+      if (!parsed.ok) {
+        s.pushToast('error', parsed.error);
+        return false;
+      }
+      const d = parsed.data;
+      const past = pushHistory();
+      const psu = d.psu ? { ...DEFAULT_PSU, ...d.psu } : s.psu;
+      const fg = d.fg ? { ...DEFAULT_FG, ...d.fg } : s.fg;
+      const dmm = d.dmm ? { ...DEFAULT_DMM, ...d.dmm } : s.dmm;
+      const scope = d.scope ? { ...DEFAULT_SCOPE, ...d.scope } : s.scope;
+      const myrio = d.myrio ? { ...DEFAULT_MYRIO, ...d.myrio } : s.myrio;
+      const simulation = recompute(d.components, d.wires, psu, fg, dmm, scope, myrio);
+      set({
+        past,
+        future: [],
+        activeExperimentId: EXPERIMENTS.some((e) => e.id === d.experimentId) ? d.experimentId : s.activeExperimentId,
+        components: d.components,
+        wires: d.wires,
+        psu,
+        fg,
+        dmm,
+        scope,
+        myrio,
+        selectedComponentId: null,
+        selectedWireId: null,
+        verification: null,
+        simulation,
+      });
+      s.pushToast('success', `Imported circuit "${d.name}" (${d.components.length} parts, ${d.wires.length} wires).`);
+      return true;
+    },
+
+    // Feature 1: Lab Notebook
+    setNotebookNote: (expId, patch) => {
+      const s = get();
+      const curr = s.notebookNotes[expId] ?? {
+        studentName: '',
+        rollNumber: '',
+        notes: '',
+        customResult: EXPERIMENTS.find((e) => e.id === expId)?.resultTemplate ?? '',
+      };
+      const nextNotes = { ...s.notebookNotes, [expId]: { ...curr, ...patch } };
+      set({ notebookNotes: nextNotes });
+      safeSaveJson(STORAGE_NOTES_KEY, nextNotes, (m) => s.pushToast('error', m));
+    },
+
+    saveNotebookSession: (title) => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      if (!exp) return;
+      const note = s.notebookNotes[exp.id];
+      const ver = verifyExperimentCircuit(exp, s.components, s.wires, s.simulation);
+      const snap = createNotebookSnapshot({
+        title,
+        studentName: note?.studentName,
+        rollNumber: note?.rollNumber,
+        personalNotes: note?.notes,
+        customResult: note?.customResult,
+        exp,
+        components: s.components,
+        wires: s.wires,
+        psu: s.psu,
+        fg: s.fg,
+        dmm: s.dmm,
+        scope: s.scope,
+        observations: s.observations[exp.id] ?? [],
+        verification: ver,
+        simulation: s.simulation,
+      });
+      const next = [snap, ...s.notebookSessions];
+      const ok = safeSaveJson(STORAGE_NOTEBOOK_KEY, next, (m) => s.pushToast('error', m));
+      set({ notebookSessions: next });
+      if (ok) s.pushToast('success', `Saved notebook session "${snap.title}".`);
+    },
+
+    restoreNotebookSession: (sessionId) => {
+      const s = get();
+      const sess = s.notebookSessions.find((n) => n.id === sessionId);
+      if (!sess) return;
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(sess.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(sess.wires));
+      const simulation = recompute(components, wires, sess.psu, sess.fg, sess.dmm, sess.scope, s.myrio);
+      const nextObs = { ...s.observations, [sess.experimentId]: JSON.parse(JSON.stringify(sess.observations)) };
+      const nextNotes = {
+        ...s.notebookNotes,
+        [sess.experimentId]: {
+          studentName: sess.studentName,
+          rollNumber: sess.rollNumber,
+          notes: sess.personalNotes,
+          customResult: sess.customResult,
+        },
+      };
+      safeSaveJson(STORAGE_OBS_KEY, nextObs);
+      safeSaveJson(STORAGE_NOTES_KEY, nextNotes);
+      set({
+        activeExperimentId: sess.experimentId,
+        components,
+        wires,
+        psu: { ...sess.psu },
+        fg: { ...sess.fg },
+        dmm: { ...sess.dmm },
+        scope: { ...sess.scope },
+        observations: nextObs,
+        notebookNotes: nextNotes,
+        verification: sess.verification,
+        simulation,
+        past: [],
+        future: [],
+      });
+      s.pushToast('info', `Restored notebook session "${sess.title}".`);
+    },
+
+    deleteNotebookSession: (sessionId) => {
+      const s = get();
+      const next = s.notebookSessions.filter((n) => n.id !== sessionId);
+      safeSaveJson(STORAGE_NOTEBOOK_KEY, next, (m) => s.pushToast('error', m));
+      set({ notebookSessions: next });
+    },
+
+    // Feature 2: Fault Injection Lab
+    startFaultScenario: (scenarioId, difficulty) => {
+      const s = get();
+      const target =
+        (scenarioId ? FAULT_SCENARIOS.find((f) => f.id === scenarioId) : undefined) ??
+        pickRandomFaultScenario(difficulty, s.activeFaultSession?.scenario.id);
+      const faultedPreset = buildFaultPreset(target);
+      const inst = buildInitialInstruments(faultedPreset);
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(faultedPreset.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(faultedPreset.wires));
+      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+
+      set({
+        activeExperimentId: target.experimentId,
+        activeChallengeId: null,
+        components,
+        wires,
+        ...inst,
+        simulation,
+        verification: null,
+        selectedComponentId: null,
+        selectedWireId: null,
+        past: [],
+        future: [],
+        activeFaultSession: {
+          scenario: target,
+          startedAt: Date.now(),
+          measurementsUsed: 0,
+          hintsUsed: 0,
+          submitted: false,
+          chosenComponentId: null,
+          chosenCategory: null,
+          score: null,
+          passed: null,
+          feedback: null,
+        },
+      });
+      s.pushToast('info', `Fault Scenario Loaded: ${target.title}. Probe the circuit in 2D Board to diagnose!`);
+    },
+
+    requestFaultHint: () => {
+      const s = get();
+      if (!s.activeFaultSession || s.activeFaultSession.submitted) return;
+      const nextHints = Math.min(2, s.activeFaultSession.hintsUsed + 1);
+      set({
+        activeFaultSession: { ...s.activeFaultSession, hintsUsed: nextHints },
+      });
+    },
+
+    submitFaultDiagnosis: (componentId, category) => {
+      const s = get();
+      const sess = s.activeFaultSession;
+      if (!sess) return;
+      const elapsedSeconds = Math.max(1, Math.round((Date.now() - sess.startedAt) / 1000));
+      const graded = gradeFaultDiagnosis({
+        scenario: sess.scenario,
+        chosenComponentId: componentId,
+        chosenCategory: category,
+        measurementsUsed: sess.measurementsUsed,
+        hintsUsed: sess.hintsUsed,
+        elapsedSeconds,
+      });
+
+      const nextProgress: StudentProgressState = {
+        ...s.progress,
+        activeDates: markTodayActive(s.progress),
+        faultAttempts: [
+          {
+            id: uid('flt'),
+            scenarioId: sess.scenario.id,
+            difficulty: sess.scenario.difficulty,
+            passed: graded.passed,
+            score: graded.score,
+            measurementsUsed: sess.measurementsUsed,
+            hintsUsed: sess.hintsUsed,
+            elapsedSeconds,
+            timestamp: new Date().toISOString(),
+          },
+          ...s.progress.faultAttempts,
+        ].slice(0, 50),
+      };
+      persistProgress(nextProgress);
+
+      set({
+        activeFaultSession: {
+          ...sess,
+          submitted: true,
+          chosenComponentId: componentId,
+          chosenCategory: category,
+          score: graded.score,
+          passed: graded.passed,
+          feedback: graded.feedback,
+        },
+      });
+      s.pushToast(graded.passed ? 'success' : 'warning', graded.feedback);
+    },
+
+    revealAndRepairFault: () => {
+      const s = get();
+      if (!s.activeFaultSession) return;
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeFaultSession!.scenario.experimentId);
+      if (!exp) return;
+      const basePreset =
+        s.activeFaultSession.scenario.id === 'flt-open-cap-hwr' && exp.altPreset
+          ? exp.altPreset
+          : exp.preset;
+      const inst = buildInitialInstruments(basePreset);
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(basePreset.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(basePreset.wires));
+      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      set({
+        components,
+        wires,
+        ...inst,
+        simulation,
+        workspaceView: 'bench',
+      });
+      s.pushToast('success', 'Fault repaired! Nominal circuit restored on breadboard.');
+    },
+
+    exitFaultLab: () => set({ activeFaultSession: null, workspaceView: 'bench' }),
+
+    // Feature 4: Circuit Versioning
+    saveCircuitVersion: (name, notes = '') => {
+      const s = get();
+      const ver: CircuitVersion = {
+        id: uid('ver'),
+        name: name.trim() || `Version ${s.circuitVersions.length + 1}`,
+        notes: notes.trim(),
+        createdAt: new Date().toISOString(),
+        experimentId: s.activeExperimentId,
+        components: JSON.parse(JSON.stringify(s.components)),
+        wires: JSON.parse(JSON.stringify(s.wires)),
+        psu: { ...s.psu },
+        fg: { ...s.fg },
+        dmm: { ...s.dmm },
+        scope: { ...s.scope },
+        myrio: { ...s.myrio },
+        simulation: JSON.parse(JSON.stringify(s.simulation)),
+      };
+      const next = [ver, ...s.circuitVersions].slice(0, 30);
+      const ok = safeSaveJson(STORAGE_VERSIONS_KEY, next, (m) => s.pushToast('error', m));
+      set({ circuitVersions: next });
+      if (ok) s.pushToast('success', `Captured snapshot "${ver.name}".`);
+    },
+
+    restoreCircuitVersion: (versionId) => {
+      const s = get();
+      const ver = s.circuitVersions.find((v) => v.id === versionId);
+      if (!ver) return;
+      const past = pushHistory();
+      const components: PlacedComponent[] = JSON.parse(JSON.stringify(ver.components));
+      const wires: Wire[] = JSON.parse(JSON.stringify(ver.wires));
+      const simulation = recompute(components, wires, ver.psu, ver.fg, ver.dmm, ver.scope, ver.myrio);
+      set({
+        past,
+        future: [],
+        activeExperimentId: ver.experimentId,
+        components,
+        wires,
+        psu: { ...ver.psu },
+        fg: { ...ver.fg },
+        dmm: { ...ver.dmm },
+        scope: { ...ver.scope },
+        myrio: { ...ver.myrio },
+        simulation,
+        workspaceView: 'bench',
+      });
+      s.pushToast('info', `Restored circuit version "${ver.name}".`);
+    },
+
+    deleteCircuitVersion: (versionId) => {
+      const s = get();
+      const next = s.circuitVersions.filter((v) => v.id !== versionId);
+      safeSaveJson(STORAGE_VERSIONS_KEY, next, (m) => s.pushToast('error', m));
+      set({ circuitVersions: next });
+    },
+
+    // Feature 5: Progress, Quizzes & Practical Exam
+    answerQuizQuestion: (questionId, optionIndex) => {
+      const s = get();
+      const q = EXPERIMENT_QUIZZES.find((item) => item.id === questionId);
+      if (!q) return;
+      const nextAnswers = { ...s.progress.quizAnswers, [questionId]: optionIndex };
+      const expQuestions = EXPERIMENT_QUIZZES.filter((item) => item.experimentId === q.experimentId);
+      const correctCount = expQuestions.filter((item) => nextAnswers[item.id] === item.correctIndex).length;
+      const entry = s.progress.experiments[q.experimentId];
+
+      const nextProgress: StudentProgressState = {
+        ...s.progress,
+        activeDates: markTodayActive(s.progress),
+        quizAnswers: nextAnswers,
+        experiments: entry
+          ? {
+              ...s.progress.experiments,
+              [q.experimentId]: {
+                ...entry,
+                quizCorrect: correctCount,
+                quizTotal: expQuestions.length,
+                status: entry.status === 'not_started' ? 'attempted' : entry.status,
+              },
+            }
+          : s.progress.experiments,
+      };
+      persistProgress(nextProgress);
+    },
+
+    recordStudySeconds: (seconds) => {
+      const s = get();
+      const entry = s.progress.experiments[s.activeExperimentId];
+      if (!entry) return;
+      const nextProgress: StudentProgressState = {
+        ...s.progress,
+        activeDates: markTodayActive(s.progress),
+        experiments: {
+          ...s.progress.experiments,
+          [s.activeExperimentId]: {
+            ...entry,
+            timeSpentSeconds: entry.timeSpentSeconds + seconds,
+          },
+        },
+      };
+      persistProgress(nextProgress);
+    },
+
+    startPracticalExam: (specId) => {
+      const s = get();
+      const spec =
+        (specId ? PRACTICAL_EXAM_POOL.find((p) => p.id === specId) : undefined) ??
+        PRACTICAL_EXAM_POOL[Math.floor(Math.random() * PRACTICAL_EXAM_POOL.length)];
+      const simulation = recompute([], [], DEFAULT_PSU, DEFAULT_FG, DEFAULT_DMM, DEFAULT_SCOPE, DEFAULT_MYRIO);
+      set({
+        activeExperimentId: spec.experimentId,
+        workMode: 'independent',
+        workspaceView: 'bench',
+        components: [],
+        wires: [],
+        psu: { ...DEFAULT_PSU },
+        fg: { ...DEFAULT_FG },
+        dmm: { ...DEFAULT_DMM },
+        scope: { ...DEFAULT_SCOPE },
+        myrio: { ...DEFAULT_MYRIO },
+        past: [],
+        future: [],
+        verification: null,
+        activeFaultSession: null,
+        simulation,
+        activeExam: {
+          spec,
+          startedAt: Date.now(),
+          result: null,
+        },
+      });
+      s.pushToast('info', `Practical Exam Started: ${spec.title}. Build the circuit independently!`);
+    },
+
+    submitPracticalExam: (studentMetricValue) => {
+      const s = get();
+      if (!s.activeExam) return;
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExam!.spec.experimentId);
+      if (!exp) return;
+      const elapsedSeconds = Math.max(1, Math.round((Date.now() - s.activeExam.startedAt) / 1000));
+      const attempt = evaluatePracticalExam({
+        spec: s.activeExam.spec,
+        exp,
+        components: s.components,
+        wires: s.wires,
+        sim: s.simulation,
+        studentValue: studentMetricValue,
+        elapsedSeconds,
+      });
+
+      const nextProgress: StudentProgressState = {
+        ...s.progress,
+        activeDates: markTodayActive(s.progress),
+        examHistory: [attempt, ...s.progress.examHistory].slice(0, 30),
+        measurementAccuracyHits: s.progress.measurementAccuracyHits + (attempt.readingAccurate ? 1 : 0),
+        measurementAccuracyTotal: s.progress.measurementAccuracyTotal + 1,
+      };
+      persistProgress(nextProgress);
+
+      set({
+        activeExam: { ...s.activeExam, result: attempt },
+        workspaceView: 'progress',
+      });
+      s.pushToast(attempt.finalScore >= 70 ? 'success' : 'warning', attempt.feedback);
+    },
+
+    exitPracticalExam: () => set({ activeExam: null }),
 
     pushToast: (type, message) => {
       const id = uid('toast');
       set((s) => ({ toasts: [...s.toasts.slice(-3), { id, type, message }] }));
       setTimeout(() => {
         get().dismissToast(id);
-      }, 3600);
+      }, 3800);
     },
 
     dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),

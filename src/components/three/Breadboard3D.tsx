@@ -27,13 +27,27 @@ function holeToWorld3D(holeId: HoleId): THREE.Vector3 {
   return new THREE.Vector3(0, 0.26, 0);
 }
 
+function disposeGroupResources(group: THREE.Group) {
+  group.traverse((obj) => {
+    if (obj instanceof THREE.Mesh) {
+      obj.geometry?.dispose();
+      if (Array.isArray(obj.material)) {
+        obj.material.forEach((m) => m.dispose());
+      } else {
+        obj.material?.dispose();
+      }
+    }
+  });
+}
+
 /**
  * Interactive 3D Breadboard View powered by Three.js.
  * Shares the exact same Zustand circuit data and live simulation state as the 2D view.
  */
 const Breadboard3D: React.FC = () => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const { components, wires, simulation, selectedComponentId, selectComponent, theme } = useLabStore();
+  const { components, wires, simulation, selectedComponentId, dmm, scope, selectComponent, theme } =
+    useLabStore();
   const [orbit, setOrbit] = useState({ theta: 0.25, phi: 0.85, radius: 13.5 });
   const dragRef = useRef<{ active: boolean; x: number; y: number }>({ active: false, x: 0, y: 0 });
   const sceneObjectsRef = useRef<{
@@ -41,6 +55,10 @@ const Breadboard3D: React.FC = () => {
     scene?: THREE.Scene;
     camera?: THREE.PerspectiveCamera;
     dynamicGroup?: THREE.Group;
+    boardMat?: THREE.MeshStandardMaterial;
+    trenchMat?: THREE.MeshStandardMaterial;
+    holeMat?: THREE.MeshBasicMaterial;
+    staticGroup?: THREE.Group;
   }>({});
 
   const isDark =
@@ -65,7 +83,7 @@ const Breadboard3D: React.FC = () => {
     el.appendChild(renderer.domElement);
 
     // Lighting
-    scene.add(new THREE.AmbientLight(0xffffff, 0.72));
+    scene.add(new THREE.AmbientLight(0xffffff, 0.74));
     const dirLight = new THREE.DirectionalLight(0xffffff, 0.85);
     dirLight.position.set(8, 16, 10);
     scene.add(dirLight);
@@ -73,26 +91,28 @@ const Breadboard3D: React.FC = () => {
     fillLight.position.set(-10, 8, -8);
     scene.add(fillLight);
 
+    const staticGroup = new THREE.Group();
+    scene.add(staticGroup);
+
     // Breadboard Chassis
     const boardW = (BREADBOARD_COLS + 4) * PITCH;
     const boardD = 5.4;
-    const boardGeo = new THREE.BoxGeometry(boardW, 0.5, boardD);
     const boardMat = new THREE.MeshStandardMaterial({
       color: isDark ? 0x1b2230 : 0xf3f0e7,
       roughness: 0.65,
       metalness: 0.05,
     });
-    const boardMesh = new THREE.Mesh(boardGeo, boardMat);
-    boardMesh.position.y = 0;
-    scene.add(boardMesh);
+    const boardMesh = new THREE.Mesh(new THREE.BoxGeometry(boardW, 0.5, boardD), boardMat);
+    staticGroup.add(boardMesh);
 
     // Central IC isolation trench
-    const trench = new THREE.Mesh(
-      new THREE.BoxGeometry(boardW - 0.6, 0.06, 0.36),
-      new THREE.MeshStandardMaterial({ color: isDark ? 0x0e1219 : 0xded9cb, roughness: 0.8 })
-    );
+    const trenchMat = new THREE.MeshStandardMaterial({
+      color: isDark ? 0x0e1219 : 0xded9cb,
+      roughness: 0.8,
+    });
+    const trench = new THREE.Mesh(new THREE.BoxGeometry(boardW - 0.6, 0.06, 0.36), trenchMat);
     trench.position.y = 0.24;
-    scene.add(trench);
+    staticGroup.add(trench);
 
     // Power rail stripes (+ red, - blue)
     const addStripe = (z: number, color: number) => {
@@ -101,14 +121,14 @@ const Breadboard3D: React.FC = () => {
         new THREE.MeshBasicMaterial({ color })
       );
       m.position.set(0, 0.255, z);
-      scene.add(m);
+      staticGroup.add(m);
     };
     addStripe(-2.35, 0xef4444);
     addStripe(-1.68, 0x3b82f6);
     addStripe(1.68, 0xef4444);
     addStripe(2.35, 0x3b82f6);
 
-    // Instanced breadboard holes (63 x 10 = 630 main holes) for 60fps performance
+    // Instanced breadboard holes (63 x 10 = 630 main holes)
     const holeGeo = new THREE.BoxGeometry(0.09, 0.03, 0.09);
     const holeMat = new THREE.MeshBasicMaterial({ color: isDark ? 0x090c11 : 0x3a3832 });
     const holesMesh = new THREE.InstancedMesh(holeGeo, holeMat, BREADBOARD_COLS * 10);
@@ -122,12 +142,22 @@ const Breadboard3D: React.FC = () => {
         holesMesh.setMatrixAt(idx++, dummy.matrix);
       }
     }
-    scene.add(holesMesh);
+    holesMesh.instanceMatrix.needsUpdate = true;
+    staticGroup.add(holesMesh);
 
     const dynamicGroup = new THREE.Group();
     scene.add(dynamicGroup);
 
-    sceneObjectsRef.current = { renderer, scene, camera, dynamicGroup };
+    sceneObjectsRef.current = {
+      renderer,
+      scene,
+      camera,
+      dynamicGroup,
+      boardMat,
+      trenchMat,
+      holeMat,
+      staticGroup,
+    };
 
     const handleResize = () => {
       if (!el) return;
@@ -163,22 +193,38 @@ const Breadboard3D: React.FC = () => {
     return () => {
       window.removeEventListener('resize', handleResize);
       renderer.domElement.removeEventListener('click', onClick);
+      disposeGroupResources(dynamicGroup);
+      disposeGroupResources(staticGroup);
       renderer.dispose();
     };
-  }, [isDark, selectComponent]);
+    // Intentionally initialize WebGL once on mount; theme updates are handled in place below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectComponent]);
 
-  // Rebuild 3D components & wires whenever circuit or simulation changes
+  // Update theme colors in place without destroying WebGL context
+  useEffect(() => {
+    const { scene, renderer, camera, boardMat, trenchMat, holeMat } = sceneObjectsRef.current;
+    if (!scene || !renderer || !camera) return;
+    scene.background = new THREE.Color(isDark ? 0x0c0f14 : 0xf1f1ed);
+    if (boardMat) boardMat.color.setHex(isDark ? 0x1b2230 : 0xf3f0e7);
+    if (trenchMat) trenchMat.color.setHex(isDark ? 0x0e1219 : 0xded9cb);
+    if (holeMat) holeMat.color.setHex(isDark ? 0x090c11 : 0x3a3832);
+    renderer.render(scene, camera);
+  }, [isDark]);
+
+  // Rebuild 3D components, wires & probes whenever circuit or simulation changes
   useEffect(() => {
     const { dynamicGroup, renderer, scene, camera } = sceneObjectsRef.current;
     if (!dynamicGroup || !renderer || !scene || !camera) return;
 
+    disposeGroupResources(dynamicGroup);
     while (dynamicGroup.children.length > 0) {
       dynamicGroup.remove(dynamicGroup.children[0]);
     }
 
-    const leadMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.75, roughness: 0.25 });
+    const createLeadMat = () =>
+      new THREE.MeshStandardMaterial({ color: 0xcbd5e1, metalness: 0.75, roughness: 0.25 });
 
-    // Build 3D components
     for (const comp of components) {
       const def = COMPONENT_LIBRARY[comp.type];
       if (!def) continue;
@@ -194,7 +240,7 @@ const Breadboard3D: React.FC = () => {
 
       // Vertical metallic leads into holes
       for (const p of pts) {
-        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.42, 8), leadMat);
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.42, 8), createLeadMat());
         leg.position.set(p.x, 0.42, p.z);
         group.add(leg);
       }
@@ -206,12 +252,12 @@ const Breadboard3D: React.FC = () => {
             color: comp.type === 'myrio' ? 0x0f766e : 0x18181b,
             roughness: 0.45,
             emissive: isSel ? 0x0d9488 : 0x000000,
-            emissiveIntensity: 0.35,
+            emissiveIntensity: 0.4,
           })
         );
         body.position.set(center.x, 0.48, center.z);
         group.add(body);
-      } else if (comp.type === 'resistor' || comp.type === 'variable_resistor') {
+      } else if (comp.type === 'resistor' || comp.type === 'variable_resistor' || comp.type === 'inductor') {
         const p0 = pts[0];
         const p1 = pts[1] ?? pts[0];
         const dir = new THREE.Vector3().subVectors(p1, p0);
@@ -222,8 +268,15 @@ const Breadboard3D: React.FC = () => {
         const cyl = new THREE.Mesh(
           new THREE.CylinderGeometry(0.11, 0.11, 0.65, 14),
           new THREE.MeshStandardMaterial({
-            color: comp.type === 'variable_resistor' ? 0x2563eb : 0xd6b98c,
+            color:
+              comp.type === 'inductor'
+                ? 0x0f766e
+                : comp.type === 'variable_resistor'
+                  ? 0x2563eb
+                  : 0xd6b98c,
             roughness: 0.5,
+            emissive: isSel ? 0x14b8a6 : 0x000000,
+            emissiveIntensity: 0.35,
           })
         );
         cyl.rotation.x = Math.PI / 2;
@@ -245,10 +298,29 @@ const Breadboard3D: React.FC = () => {
       } else if (comp.type === 'capacitor_electrolytic') {
         const cyl = new THREE.Mesh(
           new THREE.CylinderGeometry(0.24, 0.24, 0.85, 20),
-          new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.25 })
+          new THREE.MeshStandardMaterial({
+            color: 0x1e293b,
+            roughness: 0.35,
+            metalness: 0.25,
+            emissive: isSel ? 0x14b8a6 : 0x000000,
+            emissiveIntensity: 0.3,
+          })
         );
         cyl.position.set(center.x, 0.72, center.z);
         group.add(cyl);
+      } else if (comp.type === 'capacitor_ceramic') {
+        const disc = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18, 0.18, 0.09, 16),
+          new THREE.MeshStandardMaterial({
+            color: 0xd97706,
+            roughness: 0.45,
+            emissive: isSel ? 0x14b8a6 : 0x000000,
+            emissiveIntensity: 0.3,
+          })
+        );
+        disc.rotation.x = Math.PI / 2;
+        disc.position.set(center.x, 0.66, center.z);
+        group.add(disc);
       } else if (comp.type === 'led') {
         const bright = simulation.components[comp.id]?.ledBrightness ?? 0;
         const cMap: Record<string, number> = {
@@ -270,33 +342,79 @@ const Breadboard3D: React.FC = () => {
         );
         dome.position.set(center.x, 0.72, center.z);
         group.add(dome);
-      } else if (comp.type === 'diode_si' || comp.type === 'diode_zener') {
+      } else if (comp.type === 'diode_si' || comp.type === 'diode_zener' || comp.type === 'photodiode') {
         const p0 = pts[0];
         const p1 = pts[1] ?? pts[0];
         const dir = new THREE.Vector3().subVectors(p1, p0);
         const angle = Math.atan2(dir.x, dir.z);
+        const dGroup = new THREE.Group();
+        dGroup.position.set(center.x, 0.58, center.z);
+        dGroup.rotation.y = angle;
         const body = new THREE.Mesh(
           new THREE.CylinderGeometry(0.11, 0.11, 0.58, 12),
           new THREE.MeshStandardMaterial({
             color: comp.type === 'diode_zener' ? 0xb45309 : 0x18181b,
             roughness: 0.4,
+            emissive: isSel ? 0x14b8a6 : 0x000000,
+            emissiveIntensity: 0.35,
           })
         );
-        body.position.set(center.x, 0.58, center.z);
-        body.rotation.set(Math.PI / 2, 0, -angle);
-        group.add(body);
-      } else {
-        // BJT, JFET, Capacitor Ceramic, Source, Sensor, etc.
-        const box = new THREE.Mesh(
-          new THREE.BoxGeometry(0.42, 0.48, 0.34),
+        body.rotation.x = Math.PI / 2;
+        dGroup.add(body);
+        const ring = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.116, 0.116, 0.09, 12),
+          new THREE.MeshStandardMaterial({ color: comp.type === 'diode_zener' ? 0x18181b : 0xe2e8f0 })
+        );
+        ring.rotation.x = Math.PI / 2;
+        ring.position.z = 0.19;
+        dGroup.add(ring);
+        group.add(dGroup);
+      } else if (
+        comp.type === 'bjt_npn' ||
+        comp.type === 'bjt_pnp' ||
+        comp.type === 'jfet_n' ||
+        comp.type === 'mosfet_n' ||
+        comp.type === 'lm35'
+      ) {
+        const body = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18, 0.18, 0.44, 12, 1, false, 0, Math.PI),
           new THREE.MeshStandardMaterial({
-            color: comp.type === 'capacitor_ceramic' ? 0xd97706 : 0x27272a,
+            color: 0x18181b,
             roughness: 0.45,
             emissive: isSel ? 0x14b8a6 : 0x000000,
             emissiveIntensity: 0.4,
           })
         );
-        box.position.set(center.x, 0.62, center.z);
+        body.position.set(center.x, 0.65, center.z);
+        group.add(body);
+      } else if (comp.type === 'ground') {
+        const pin = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.08, 0.08, 0.25, 10),
+          new THREE.MeshStandardMaterial({ color: 0x14b8a6 })
+        );
+        pin.position.set(center.x, 0.5, center.z);
+        group.add(pin);
+      } else {
+        const col =
+          comp.type === 'ac_transformer'
+            ? 0x0f766e
+            : comp.type === 'func_gen_tap'
+              ? 0xb45309
+              : comp.type === 'hc05'
+                ? 0x1e40af
+                : comp.type === 'ldr'
+                  ? 0x9a3412
+                  : 0x27272a;
+        const box = new THREE.Mesh(
+          new THREE.BoxGeometry(0.46, 0.42, 0.36),
+          new THREE.MeshStandardMaterial({
+            color: col,
+            roughness: 0.45,
+            emissive: isSel ? 0x14b8a6 : 0x000000,
+            emissiveIntensity: 0.4,
+          })
+        );
+        box.position.set(center.x, 0.6, center.z);
         group.add(box);
       }
 
@@ -318,8 +436,27 @@ const Breadboard3D: React.FC = () => {
       dynamicGroup.add(tube);
     }
 
+    // 3D Probe pins
+    const add3DProbe = (hole: HoleId | null, color: number) => {
+      if (!hole) return;
+      const p = holeToWorld3D(hole);
+      const tip = new THREE.Mesh(
+        new THREE.ConeGeometry(0.07, 0.55, 10),
+        new THREE.MeshStandardMaterial({ color, emissive: color, emissiveIntensity: 0.25 })
+      );
+      tip.rotation.x = Math.PI;
+      tip.position.set(p.x, 0.56, p.z);
+      dynamicGroup.add(tip);
+    };
+    add3DProbe(dmm.redProbe, 0xef4444);
+    add3DProbe(dmm.blackProbe, 0x334155);
+    if (scope.enabled) {
+      add3DProbe(scope.ch1Probe, 0x14b8a6);
+      add3DProbe(scope.ch2Probe, 0xf59e0b);
+    }
+
     renderer.render(scene, camera);
-  }, [components, wires, simulation, selectedComponentId]);
+  }, [components, wires, simulation, selectedComponentId, dmm, scope]);
 
   // Update camera on orbit change
   useEffect(() => {
@@ -336,8 +473,9 @@ const Breadboard3D: React.FC = () => {
 
   return (
     <div
-      className="relative h-full w-full overflow-hidden bg-bench-bg select-none"
+      className="relative h-full w-full overflow-hidden bg-bench-bg select-none touch-none"
       onPointerDown={(e) => {
+        e.currentTarget.setPointerCapture(e.pointerId);
         dragRef.current = { active: true, x: e.clientX, y: e.clientY };
       }}
       onPointerMove={(e) => {
@@ -351,10 +489,17 @@ const Breadboard3D: React.FC = () => {
           phi: Math.max(0.2, Math.min(1.45, o.phi - dy * 0.008)),
         }));
       }}
-      onPointerUp={() => {
+      onPointerUp={(e) => {
         dragRef.current.active = false;
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          try {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+        }
       }}
-      onPointerLeave={() => {
+      onPointerCancel={() => {
         dragRef.current.active = false;
       }}
       onWheel={(e) => {

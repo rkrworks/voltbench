@@ -24,9 +24,12 @@ export const BottomPanel: React.FC = () => {
     observations,
     recordCurrentObservation,
     runAutoSweep,
+    updateObservationCell,
     deleteObservationRow,
     clearObservations,
     simulation,
+    panelSizes,
+    setPanelSizes,
     pushToast,
   } = useLabStore();
 
@@ -34,6 +37,23 @@ export const BottomPanel: React.FC = () => {
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
   const tableSpec = exp?.observationTables[0];
   const rows = (exp ? observations[exp.id] : []) ?? [];
+
+  const startResize = (e: React.PointerEvent) => {
+    if (!bottomPanelOpen) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = panelSizes.bottomHeight;
+    const onMove = (ev: PointerEvent) => {
+      const next = Math.max(140, Math.min(420, startH - (ev.clientY - startY)));
+      setPanelSizes({ bottomHeight: next });
+    };
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
 
   const exportCsv = () => {
     if (!tableSpec || rows.length === 0) {
@@ -67,7 +87,6 @@ export const BottomPanel: React.FC = () => {
     pushToast('success', 'Exported graph SVG.');
   };
 
-  // Compute experiment-specific derived quantities from actual observations
   const derivedStats = React.useMemo(() => {
     if (!exp || rows.length < 2) return [];
     const stats: { label: string; value: string }[] = [];
@@ -104,19 +123,30 @@ export const BottomPanel: React.FC = () => {
 
   return (
     <div
-      className={`flex shrink-0 flex-col border-t border-bench-border bg-bench-surface transition-all ${
-        bottomPanelOpen ? 'h-56' : 'h-9'
-      }`}
+      style={{ height: bottomPanelOpen ? panelSizes.bottomHeight : 36 }}
+      className="relative flex shrink-0 flex-col border-t border-bench-border bg-bench-surface"
     >
+      {bottomPanelOpen && (
+        <div
+          onPointerDown={startResize}
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize bottom observations panel"
+          className="absolute left-0 right-0 top-0 z-20 h-1 cursor-row-resize hover:bg-bench-accent/50"
+        />
+      )}
+
       {/* Header Bar */}
-      <div className="flex h-9 items-center justify-between border-b border-bench-border px-3 text-xs">
-        <div className="flex items-center gap-1">
+      <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-bench-border px-3 text-xs">
+        <div role="tablist" className="flex items-center gap-1 overflow-x-auto">
           <button
+            role="tab"
+            aria-selected={bottomTab === 'observations' && bottomPanelOpen}
             onClick={() => {
               setBottomTab('observations');
               setBottomPanelOpen(true);
             }}
-            className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium ${
+            className={`flex shrink-0 items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium ${
               bottomTab === 'observations' && bottomPanelOpen
                 ? 'bg-bench-accent-soft text-bench-accent'
                 : 'text-bench-muted hover:text-bench-ink'
@@ -126,11 +156,13 @@ export const BottomPanel: React.FC = () => {
             Observations ({rows.length})
           </button>
           <button
+            role="tab"
+            aria-selected={bottomTab === 'graphs' && bottomPanelOpen}
             onClick={() => {
               setBottomTab('graphs');
               setBottomPanelOpen(true);
             }}
-            className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium ${
+            className={`flex shrink-0 items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium ${
               bottomTab === 'graphs' && bottomPanelOpen
                 ? 'bg-bench-accent-soft text-bench-accent'
                 : 'text-bench-muted hover:text-bench-ink'
@@ -140,11 +172,13 @@ export const BottomPanel: React.FC = () => {
             Graph Plotter
           </button>
           <button
+            role="tab"
+            aria-selected={bottomTab === 'console' && bottomPanelOpen}
             onClick={() => {
               setBottomTab('console');
               setBottomPanelOpen(true);
             }}
-            className={`flex items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium ${
+            className={`flex shrink-0 items-center gap-1.5 rounded-sharp px-2.5 py-1 font-medium ${
               bottomTab === 'console' && bottomPanelOpen
                 ? 'bg-bench-accent-soft text-bench-accent'
                 : 'text-bench-muted hover:text-bench-ink'
@@ -156,13 +190,13 @@ export const BottomPanel: React.FC = () => {
         </div>
 
         {/* Action buttons */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1.5">
           <button
             onClick={recordCurrentObservation}
             className="flex items-center gap-1 rounded-sharp bg-bench-accent px-2.5 py-1 text-[11px] font-medium text-white hover:bg-bench-accent-hover"
           >
             <Plus className="h-3 w-3" />
-            Record Reading
+            <span className="hidden sm:inline">Record Reading</span>
           </button>
           <button
             onClick={runAutoSweep}
@@ -170,13 +204,14 @@ export const BottomPanel: React.FC = () => {
             title="Run real MNA simulation sweep across experiment parameters"
           >
             <PlayCircle className="h-3 w-3 text-bench-accent" />
-            Auto-Sweep
+            <span className="hidden sm:inline">Auto-Sweep</span>
           </button>
           {bottomTab === 'observations' && (
             <button
               onClick={exportCsv}
               className="rounded-sharp border border-bench-border p-1 text-bench-muted hover:text-bench-ink"
               title="Export CSV"
+              aria-label="Export observations CSV"
             >
               <Download className="h-3.5 w-3.5" />
             </button>
@@ -186,6 +221,7 @@ export const BottomPanel: React.FC = () => {
               onClick={exportGraphSvg}
               className="rounded-sharp border border-bench-border p-1 text-bench-muted hover:text-bench-ink"
               title="Export Graph SVG"
+              aria-label="Export graph SVG"
             >
               <Download className="h-3.5 w-3.5" />
             </button>
@@ -207,7 +243,12 @@ export const BottomPanel: React.FC = () => {
           {bottomTab === 'observations' && tableSpec && (
             <div className="space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-bench-ink">{tableSpec.title}</span>
+                <span className="font-semibold text-bench-ink">
+                  {tableSpec.title}{' '}
+                  <span className="ml-1 rounded-sharp bg-bench-elevated px-1.5 py-0.5 font-mono text-[9.5px] font-normal text-bench-muted">
+                    SIMULATED READINGS
+                  </span>
+                </span>
                 <div className="flex items-center gap-3">
                   {derivedStats.map((st) => (
                     <span
@@ -258,8 +299,19 @@ export const BottomPanel: React.FC = () => {
                         <tr key={r.id} className="border-b border-bench-border/60 hover:bg-bench-panel/60">
                           <td className="px-2.5 py-1 text-bench-muted">{idx + 1}</td>
                           {tableSpec.columns.map((col) => (
-                            <td key={col.key} className="px-2.5 py-1 text-bench-ink">
-                              {r.values[col.key] ?? '—'}
+                            <td key={col.key} className="px-1.5 py-0.5 text-bench-ink">
+                              <input
+                                type="text"
+                                aria-label={`${col.label} row ${idx + 1}`}
+                                value={String(r.values[col.key] ?? '')}
+                                onChange={(e) => {
+                                  const raw = e.target.value;
+                                  const num = Number(raw);
+                                  const val = raw.trim() !== '' && Number.isFinite(num) ? num : raw;
+                                  if (exp) updateObservationCell(exp.id, r.id, col.key, val);
+                                }}
+                                className="w-full min-w-[56px] rounded-[2px] bg-transparent px-1 py-0.5 font-mono text-[11px] text-bench-ink focus:bg-bench-panel focus:outline-none focus:ring-1 focus:ring-bench-accent"
+                              />
                             </td>
                           ))}
                           <td className="px-2 py-1">
@@ -315,7 +367,7 @@ export const BottomPanel: React.FC = () => {
 
                 const sx = (x: number) => pad.l + ((x - minX) / spanX) * plotW;
                 const sy = (y: number) => pad.t + plotH - ((y - minY) / spanY) * plotH;
-                const palette = ['#14b8a6', '#f59e0b', '#3b82f6'];
+                const palette = ['#0d9488', '#d97706', '#2563eb'];
 
                 return (
                   <div className="flex h-full w-full items-center gap-4">
@@ -324,7 +376,6 @@ export const BottomPanel: React.FC = () => {
                       viewBox={`0 0 ${W} ${H}`}
                       className="h-full max-w-2xl flex-1 rounded-sharp border border-bench-border bg-bench-panel"
                     >
-                      {/* Grid lines */}
                       {[0, 0.25, 0.5, 0.75, 1].map((f) => {
                         const y = pad.t + f * plotH;
                         const val = maxY - f * spanY;
@@ -349,7 +400,6 @@ export const BottomPanel: React.FC = () => {
                           </g>
                         );
                       })}
-                      {/* Axis labels */}
                       <text x={pad.l + plotW / 2} y={H - 4} textAnchor="middle" fontSize={9.5} fill="var(--ink)" fontWeight={600}>
                         {tableSpec.xLabel}
                       </text>
@@ -365,7 +415,6 @@ export const BottomPanel: React.FC = () => {
                         {tableSpec.yLabel}
                       </text>
 
-                      {/* Data series */}
                       {ptsBySeries.map((pts, sIdx) => {
                         const color = palette[sIdx % palette.length];
                         const pathD = pts
@@ -382,7 +431,7 @@ export const BottomPanel: React.FC = () => {
                       })}
                     </svg>
 
-                    <div className="w-56 space-y-2 text-[11px]">
+                    <div className="hidden w-56 space-y-2 text-[11px] sm:block">
                       <div className="font-semibold text-bench-ink">Plot Legend & Derived Metrics</div>
                       {yKeys.map((yk, i) => (
                         <div key={yk} className="flex items-center gap-2 font-mono">
@@ -415,7 +464,7 @@ export const BottomPanel: React.FC = () => {
               <div className="flex items-center justify-between rounded-sharp border border-bench-border bg-bench-panel px-2.5 py-1.5">
                 <span>
                   MNA Solver Status:{' '}
-                  <strong className={simulation.converged ? 'text-emerald-400' : 'text-amber-400'}>
+                  <strong className={simulation.converged ? 'text-bench-success' : 'text-bench-amber'}>
                     {simulation.converged ? 'CONVERGED' : 'ITERATION LIMIT'}
                   </strong>{' '}
                   ({simulation.iterations} Newton-Raphson iterations)
@@ -426,7 +475,7 @@ export const BottomPanel: React.FC = () => {
               </div>
 
               {simulation.diagnostics.length === 0 ? (
-                <div className="px-2 py-3 text-emerald-400">
+                <div className="px-2 py-3 text-bench-success">
                   ✓ No electrical errors, polarity faults, or over-current conditions detected.
                 </div>
               ) : (
@@ -435,9 +484,9 @@ export const BottomPanel: React.FC = () => {
                     key={d.id}
                     className={`flex items-start gap-2 rounded-sharp border px-2.5 py-1.5 ${
                       d.severity === 'error'
-                        ? 'border-red-500/40 bg-red-500/10 text-red-400'
+                        ? 'border-red-500/40 bg-red-500/10 text-bench-danger'
                         : d.severity === 'warning'
-                          ? 'border-amber-500/40 bg-amber-500/10 text-amber-400'
+                          ? 'border-amber-500/40 bg-amber-500/10 text-bench-amber'
                           : 'border-bench-border bg-bench-panel text-bench-muted'
                     }`}
                   >
