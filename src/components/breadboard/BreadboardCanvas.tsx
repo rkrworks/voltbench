@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
+  LayoutGrid,
   Maximize2,
   MousePointer2,
   RotateCw,
@@ -14,7 +15,10 @@ import { COMPONENT_LIBRARY } from '../../data/components';
 import {
   BREADBOARD_COLS,
   buildBreadboardConnectivity,
+  clampComponentAnchor,
+  findComponentOverlap,
   formatHoleLabel,
+  getComponentFootprint,
   getComponentPinHoles,
   makeMainHoleId,
   makeRailHoleId,
@@ -262,6 +266,7 @@ export const BreadboardCanvas: React.FC = () => {
   const {
     components,
     wires,
+    occupancyIndex,
     selectedComponentId,
     selectedWireId,
     activeTool,
@@ -284,7 +289,10 @@ export const BreadboardCanvas: React.FC = () => {
     addComponent,
     beginComponentDrag,
     moveComponent,
+    commitComponentDrag,
+    cancelComponentDrag,
     rotateComponent,
+    tidyLayout,
     removeComponent,
     handleHoleClick,
     cancelWire,
@@ -298,6 +306,24 @@ export const BreadboardCanvas: React.FC = () => {
   const [isPanning, setIsPanning] = useState(false);
   const panStart = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
   const [draggingCompId, setDraggingCompId] = useState<string | null>(null);
+  const dragMetaRef = useRef<{
+    compId: string;
+    grabOffsetX: number;
+    grabOffsetY: number;
+    origCol: number;
+    origRow: number;
+    lastValidCol: number;
+    lastValidRow: number;
+  } | null>(null);
+  const [dragGhost, setDragGhost] = useState<{
+    compId: string;
+    snapCol: number;
+    snapRow: number;
+    deltaX: number;
+    deltaY: number;
+    unsnapped: boolean;
+    valid: boolean;
+  } | null>(null);
   const [cursorSvg, setCursorSvg] = useState<{ x: number; y: number } | null>(null);
 
   const hideFaultDetails = Boolean(activeFaultSession && !activeFaultSession.submitted);
@@ -358,6 +384,22 @@ export const BreadboardCanvas: React.FC = () => {
     return () => window.removeEventListener('pointermove', onWinMove);
   }, [pendingWireStart, clientToSvgCoords]);
 
+  // Escape cancels an active component drag and restores pre-drag coordinates
+  useEffect(() => {
+    if (!draggingCompId) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelComponentDrag();
+        dragMetaRef.current = null;
+        setDraggingCompId(null);
+        setDragGhost(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [draggingCompId, cancelComponentDrag]);
+
   const handleHoleEnter = useCallback((hole: HoleId) => setHoveredHole(hole), [setHoveredHole]);
   const handleHoleLeave = useCallback(() => setHoveredHole(null), [setHoveredHole]);
   const handleHoleClickCb = useCallback((hole: HoleId) => handleHoleClick(hole), [handleHoleClick]);
@@ -384,10 +426,48 @@ export const BreadboardCanvas: React.FC = () => {
       });
       return;
     }
-    if (draggingCompId) {
+    if (draggingCompId && dragMetaRef.current) {
+      const meta = dragMetaRef.current;
+      const comp = components.find((c) => c.id === meta.compId);
+      const def = comp ? COMPONENT_LIBRARY[comp.type] : undefined;
+      if (!comp || !def) return;
+
       const coords = clientToSvgCoords(e.clientX, e.clientY);
-      const { col, row } = xyToNearestMainHole(coords.x, coords.y);
-      moveComponent(draggingCompId, col, row, true);
+      const targetX = coords.x - meta.grabOffsetX;
+      const targetY = coords.y - meta.grabOffsetY;
+      const nearest = xyToNearestMainHole(targetX, targetY);
+      const clamped = clampComponentAnchor(nearest.col, nearest.row, comp.rotation, def);
+      const conflict = findComponentOverlap(
+        { id: comp.id, type: comp.type, col: clamped.col, row: clamped.row, rotation: comp.rotation },
+        components,
+        COMPONENT_LIBRARY,
+        occupancyIndex
+      );
+      const valid = conflict === null;
+      const unsnapped = e.shiftKey;
+
+      if (valid && !unsnapped) {
+        if (clamped.col !== comp.col || clamped.row !== comp.row) {
+          moveComponent(comp.id, clamped.col, clamped.row, true);
+        }
+        meta.lastValidCol = clamped.col;
+        meta.lastValidRow = clamped.row;
+      }
+
+      const baseXY = holeToXY(makeMainHoleId(valid && !unsnapped ? clamped.col : comp.col, valid && !unsnapped ? clamped.row : comp.row));
+      const snapXY = holeToXY(makeMainHoleId(clamped.col, clamped.row));
+      const deltaX = unsnapped ? targetX - baseXY.x : snapXY.x - baseXY.x;
+      const deltaY = unsnapped ? targetY - baseXY.y : snapXY.y - baseXY.y;
+
+      setDragGhost({
+        compId: comp.id,
+        snapCol: clamped.col,
+        snapRow: clamped.row,
+        deltaX,
+        deltaY,
+        unsnapped,
+        valid,
+      });
     }
   };
 
@@ -400,7 +480,23 @@ export const BreadboardCanvas: React.FC = () => {
       }
     }
     setIsPanning(false);
+
+    if (draggingCompId && dragMetaRef.current) {
+      const meta = dragMetaRef.current;
+      if (e.type === 'pointercancel') {
+        cancelComponentDrag();
+      } else if (dragGhost && dragGhost.valid) {
+        moveComponent(meta.compId, dragGhost.snapCol, dragGhost.snapRow, true);
+        commitComponentDrag();
+      } else {
+        moveComponent(meta.compId, meta.lastValidCol, meta.lastValidRow, true);
+        commitComponentDrag();
+        pushToast('warning', 'Slot occupied — snapped back to last free position.');
+      }
+    }
+    dragMetaRef.current = null;
     setDraggingCompId(null);
+    setDragGhost(null);
   };
 
   const handleDrop = (e: React.DragEvent) => {
@@ -409,11 +505,14 @@ export const BreadboardCanvas: React.FC = () => {
     if (!compType || !(compType in COMPONENT_LIBRARY)) return;
     const coords = clientToSvgCoords(e.clientX, e.clientY);
     const { col, row } = xyToNearestMainHole(coords.x, coords.y);
-    addComponent(compType as keyof typeof COMPONENT_LIBRARY, col, row, false);
-    pushToast(
-      'info',
-      `Placed ${COMPONENT_LIBRARY[compType as keyof typeof COMPONENT_LIBRARY].shortName} at ${ROW_LETTERS[row].toUpperCase()}${col}`
-    );
+    const placed = addComponent(compType as keyof typeof COMPONENT_LIBRARY, col, row, true);
+    if (placed) {
+      const shifted = placed.col !== col || placed.row !== row;
+      pushToast(
+        'info',
+        `${shifted ? 'Nearest free slot picked — placed' : 'Placed'} ${COMPONENT_LIBRARY[compType as keyof typeof COMPONENT_LIBRARY].shortName} at ${ROW_LETTERS[placed.row].toUpperCase()}${placed.col}`
+      );
+    }
   };
 
   const exportSvgImage = () => {
@@ -464,8 +563,28 @@ export const BreadboardCanvas: React.FC = () => {
           e.stopPropagation();
           if (activeTool === 'select') {
             selectComponent(comp.id);
-            beginComponentDrag();
+            const coords = clientToSvgCoords(e.clientX, e.clientY);
+            const anchorXY = holeToXY(makeMainHoleId(comp.col, comp.row));
+            dragMetaRef.current = {
+              compId: comp.id,
+              grabOffsetX: coords.x - anchorXY.x,
+              grabOffsetY: coords.y - anchorXY.y,
+              origCol: comp.col,
+              origRow: comp.row,
+              lastValidCol: comp.col,
+              lastValidRow: comp.row,
+            };
+            beginComponentDrag(comp.id);
             setDraggingCompId(comp.id);
+            setDragGhost({
+              compId: comp.id,
+              snapCol: comp.col,
+              snapRow: comp.row,
+              deltaX: 0,
+              deltaY: 0,
+              unsnapped: false,
+              valid: true,
+            });
             svgRef.current?.setPointerCapture?.(e.pointerId);
           }
         }}
@@ -482,6 +601,16 @@ export const BreadboardCanvas: React.FC = () => {
           }
         }}
       >
+        {/* Generous transparent hit box so grabbing anywhere on component body drags smoothly */}
+        <rect
+          x={minX - 6}
+          y={minY - 11}
+          width={Math.max(24, maxX - minX + 12)}
+          height={Math.max(24, maxY - minY + 22)}
+          rx={4}
+          fill="transparent"
+        />
+
         {/* Selection bounding halo */}
         {isSelected && (
           <rect
@@ -962,6 +1091,17 @@ export const BreadboardCanvas: React.FC = () => {
             <span className="hidden sm:inline">Voltages</span>
           </button>
 
+          <button
+            onClick={tidyLayout}
+            disabled={components.length === 0}
+            className="flex items-center gap-1 rounded-sharp border border-bench-border px-2 py-1 text-bench-muted transition-colors hover:bg-bench-elevated hover:text-bench-ink disabled:opacity-40"
+            title="Tidy layout into non-overlapping rows preserving connections"
+            aria-label="Tidy breadboard layout"
+          >
+            <LayoutGrid className="h-3.5 w-3.5" />
+            <span className="hidden sm:inline">Tidy</span>
+          </button>
+
           <div className="flex items-center rounded-sharp border border-bench-border bg-bench-panel">
             <button
               onClick={() => setZoom((z) => Math.max(0.55, Number((z - 0.15).toFixed(2))))}
@@ -1195,6 +1335,56 @@ export const BreadboardCanvas: React.FC = () => {
           {/* Placed Electronic Components */}
           {components.map(renderComponentVisual)}
 
+          {/* Drag Footprint Ghost Preview (Green = free, Red = overlap conflict) */}
+          {dragGhost && (() => {
+            const gComp = components.find((c) => c.id === dragGhost.compId);
+            const gDef = gComp ? COMPONENT_LIBRARY[gComp.type] : undefined;
+            if (!gComp || !gDef) return null;
+            const anchorXY = holeToXY(makeMainHoleId(gComp.col, gComp.row));
+            const previewXY = { x: anchorXY.x + dragGhost.deltaX, y: anchorXY.y + dragGhost.deltaY };
+            const fp = getComponentFootprint(
+              { col: dragGhost.snapCol, row: dragGhost.snapRow, rotation: gComp.rotation, type: gComp.type },
+              gDef,
+              0
+            );
+            const tl = holeToXY(makeMainHoleId(fp.coreBox.minCol, fp.coreBox.minRow));
+            const br = holeToXY(makeMainHoleId(fp.coreBox.maxCol, fp.coreBox.maxRow));
+            const snapAnchorXY = holeToXY(makeMainHoleId(dragGhost.snapCol, dragGhost.snapRow));
+            const gx = previewXY.x - (snapAnchorXY.x - tl.x) - 9;
+            const gy = previewXY.y - (snapAnchorXY.y - tl.y) - 9;
+            const gw = Math.max(18, br.x - tl.x + 18);
+            const gh = Math.max(18, br.y - tl.y + 18);
+            const stroke = dragGhost.valid ? '#22c55e' : '#ef4444';
+            const fill = dragGhost.valid ? 'rgba(34, 197, 94, 0.16)' : 'rgba(239, 68, 68, 0.22)';
+            return (
+              <g className="pointer-events-none select-none">
+                <rect
+                  x={gx}
+                  y={gy}
+                  width={gw}
+                  height={gh}
+                  rx={5}
+                  fill={fill}
+                  stroke={stroke}
+                  strokeWidth={2}
+                  strokeDasharray="4 3"
+                />
+                <rect x={gx} y={gy - 14} width={dragGhost.valid ? 42 : 56} height={13} rx={2.5} fill={stroke} />
+                <text
+                  x={gx + (dragGhost.valid ? 21 : 28)}
+                  y={gy - 4.5}
+                  textAnchor="middle"
+                  fontSize={7.5}
+                  fontWeight={700}
+                  fill="#ffffff"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  {dragGhost.valid ? (dragGhost.unsnapped ? 'FREE*' : 'FREE') : 'OVERLAP'}
+                </text>
+              </g>
+            );
+          })()}
+
           {/* Optional Node Voltage Overlay */}
           {showVoltageOverlay &&
             components.map((comp) => {
@@ -1257,7 +1447,7 @@ export const BreadboardCanvas: React.FC = () => {
           )}
           <span className="hidden text-bench-border-strong lg:inline">|</span>
           <span className="hidden lg:inline">
-            Shift+Drag: Pan • Wheel: Zoom • Double-Click: Rotate/Toggle
+            Drag: Move (Hold Shift: Free, Esc: Cancel) • Shift+Drag Bg: Pan • Wheel: Zoom
           </span>
         </div>
       </div>

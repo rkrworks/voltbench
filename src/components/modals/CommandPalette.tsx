@@ -12,6 +12,7 @@ export const CommandPalette: React.FC = () => {
     addComponent,
     runCheckCircuit,
     runAutoSweep,
+    tidyLayout,
     setWorkspaceView,
   } = useLabStore();
   const [query, setQuery] = useState('');
@@ -26,6 +27,7 @@ export const CommandPalette: React.FC = () => {
   const results = useMemo(() => {
     const q = query.trim().toLowerCase();
     const workspaceItems = [
+      { id: 'ws-tidy', group: 'Layout', title: 'Tidy Layout (Arrange Non-Overlapping Rows)', subtitle: 'Preserves connections', onRun: () => tidyLayout() },
       { id: 'ws-bench', group: 'Workspace', title: 'Open Breadboard Bench', subtitle: '2D / 3D / Schematic', onRun: () => setWorkspaceView('bench') },
       { id: 'ws-nb', group: 'Workspace', title: 'Open Virtual Lab Notebook & PDF Report', subtitle: 'Feature 1', onRun: () => setWorkspaceView('notebook') },
       { id: 'ws-flt', group: 'Workspace', title: 'Open Fault Injection & Troubleshooting Lab', subtitle: 'Feature 2', onRun: () => setWorkspaceView('faultlab') },
@@ -65,8 +67,8 @@ export const CommandPalette: React.FC = () => {
         onRun: () => addComponent(c.type, 20, c.isDip ? 4 : 2, true),
       }));
 
-    return [...workspaceItems.slice(0, 4), ...expItems.slice(0, 6), ...compItems];
-  }, [query, selectExperiment, addComponent, setWorkspaceView]);
+    return [...workspaceItems.slice(0, 5), ...expItems.slice(0, 6), ...compItems];
+  }, [query, selectExperiment, addComponent, setWorkspaceView, tidyLayout]);
 
   if (!commandPaletteOpen) return null;
 
@@ -126,6 +128,15 @@ export const CommandPalette: React.FC = () => {
             className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-0.5 text-bench-ink hover:border-bench-accent"
           >
             Run Auto-Sweep & Plot
+          </button>
+          <button
+            onClick={() => {
+              tidyLayout();
+              setCommandPaletteOpen(false);
+            }}
+            className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-0.5 text-bench-ink hover:border-bench-accent"
+          >
+            Tidy Layout
           </button>
         </div>
 

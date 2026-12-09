@@ -3,7 +3,14 @@ import { COMPONENT_LIBRARY } from '../data/components';
 import { EXPERIMENTS } from '../data/experiments';
 import { EXPERIMENT_QUIZZES } from '../data/quizzes';
 import { generateUniqueComponentLabel, useLabStore } from '../store/labStore';
-import { buildBreadboardConnectivity, clampComponentAnchor, getComponentPinHoles } from './breadboard';
+import {
+  buildBreadboardConnectivity,
+  clampComponentAnchor,
+  findComponentOverlap,
+  getComponentPinHoles,
+  isWithinBoardBounds,
+} from './breadboard';
+import { CHALLENGES } from './verifier';
 import { DEFAULT_EXPLORER_PARAMS, ExplorerDeviceId, runExplorerSweep } from './explorer';
 import { buildFaultPreset, FAULT_SCENARIOS, gradeFaultDiagnosis } from './faultLab';
 import { computeNotebookCalculations, createNotebookSnapshot } from './notebook';
@@ -675,5 +682,95 @@ describe('Part A Bug Fixes (A1-A8)', () => {
       myrio: baseMyRio,
     });
     expect(simPotOhm.dmm.value!).toBeCloseTo(5000, -1);
+  });
+});
+
+describe('Part B Footprint, Occupancy, Drag/Rotate/Drop & Tidy Layout', () => {
+  it('verifies all 13 experiment presets, altPresets, and challenges load with zero collisions and zero off-board pins', () => {
+    const checkPreset = (name: string, components: PlacedComponent[]) => {
+      for (const comp of components) {
+        const def = COMPONENT_LIBRARY[comp.type];
+        expect(def, `Missing def for ${comp.type}`).toBeDefined();
+        expect(
+          isWithinBoardBounds(comp.col, comp.row, comp.rotation, def),
+          `Off-board component ${comp.id} in ${name}`
+        ).toBe(true);
+        const overlap = findComponentOverlap(comp, components, COMPONENT_LIBRARY);
+        expect(overlap, `Overlap in ${name} between ${comp.id} and ${overlap}`).toBeNull();
+      }
+    };
+    for (const exp of EXPERIMENTS) {
+      checkPreset(exp.id, exp.preset.components);
+      if (exp.altPreset) checkPreset(`${exp.id}:alt`, exp.altPreset.components);
+    }
+    for (const ch of CHALLENGES) {
+      checkPreset(`challenge:${ch.id}`, ch.starterPreset.components);
+    }
+  });
+
+  it('rejects overlapping placements, allows 1-hole adjacent placements, snaps drop & updates occupancyIndex', () => {
+    const store = useLabStore.getState();
+    store.clearWorkspace();
+
+    const r1 = store.addComponent('resistor', 10, 2, false)!; // cols 10..14, row 2
+    expect(useLabStore.getState().occupancyIndex['c10r2']).toBe(r1.id);
+    expect(useLabStore.getState().occupancyIndex['c15r2']).toBe(r1.id); // 1-hole clearance margin
+
+    // Overlap & zero-gap adjacent rejected
+    expect(store.addComponent('resistor', 12, 2, false)).toBeNull();
+    expect(store.addComponent('resistor', 15, 2, false)).toBeNull();
+
+    // Adjacent with 1-hole clearance (col 16 -> cols 16..20, row 2; or col 10, row 4) allowed
+    const rAdjCol = store.addComponent('resistor', 16, 2, false);
+    expect(rAdjCol).not.toBeNull();
+    const rAdjRow = store.addComponent('resistor', 10, 4, false);
+    expect(rAdjRow).not.toBeNull();
+
+    // Drop with findFreeIfOccupied snaps to nearest free spot cleanly
+    const dropped = store.addComponent('resistor', 10, 2, true)!;
+    expect(dropped).not.toBeNull();
+    expect(findComponentOverlap(dropped, useLabStore.getState().components.filter((c) => c.id !== dropped.id), COMPONENT_LIBRARY)).toBeNull();
+
+    // Deleting frees occupancy holes immediately
+    store.removeComponent(dropped.id);
+    const holeKey = `c${dropped.col}r${dropped.row}`;
+    expect(useLabStore.getState().occupancyIndex[holeKey]).not.toBe(dropped.id);
+  });
+
+  it('checks rotation collisions (finds next free rotation or rejects) and cancels drag on Escape', () => {
+    const store = useLabStore.getState();
+    store.clearWorkspace();
+
+    // Place r1 vertically-free: block 90° below r1 by placing blocker at row 5
+    const r1 = store.addComponent('resistor', 20, 2, false)!; // cols 20..24, row 2
+    store.addComponent('resistor', 20, 5, false); // cols 20..24, row 5 (blocks rot=90 downward into row 4..6)
+    // Rot=90 collides with blocker at row 5, so rotateComponent should skip 90 and advance to 180 (cols 16..20, row 2)!
+    const rotated = store.rotateComponent(r1.id);
+    expect(rotated).toBe(true);
+    expect(useLabStore.getState().components.find((c) => c.id === r1.id)?.rotation).toBe(180);
+
+    // Drag + Escape cancel restores original position and adds 0 undo entries
+    const origCol = useLabStore.getState().components.find((c) => c.id === r1.id)!.col;
+    const pastLen = useLabStore.getState().past.length;
+    store.beginComponentDrag(r1.id);
+    store.moveComponent(r1.id, 40, 2, true);
+    expect(useLabStore.getState().components.find((c) => c.id === r1.id)?.col).toBe(40);
+    store.cancelComponentDrag();
+    expect(useLabStore.getState().components.find((c) => c.id === r1.id)?.col).toBe(origCol);
+    expect(useLabStore.getState().past.length).toBe(pastLen);
+  });
+
+  it('tidies cluttered breadboard into non-overlapping rows while keeping electrical connections intact', () => {
+    const store = useLabStore.getState();
+    store.selectExperiment('exp-3', true, false);
+    const vBefore = useLabStore.getState().simulation.dmm.value!;
+
+    store.tidyLayout();
+    const afterState = useLabStore.getState();
+    for (const c of afterState.components) {
+      expect(findComponentOverlap(c, afterState.components, COMPONENT_LIBRARY)).toBeNull();
+    }
+    expect(afterState.simulation.converged).toBe(true);
+    expect(afterState.simulation.dmm.value!).toBeCloseTo(vBefore, 2);
   });
 });

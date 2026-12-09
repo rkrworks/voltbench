@@ -47,6 +47,7 @@ export const App: React.FC = () => {
     removeWire,
     setActiveTool,
     cancelWire,
+    cancelComponentDrag,
     undo,
     redo,
     setCommandPaletteOpen,
@@ -122,6 +123,7 @@ export const App: React.FC = () => {
         return;
       }
       if (e.key === 'Escape') {
+        cancelComponentDrag();
         cancelWire();
         setActiveTool('select');
         setCommandPaletteOpen(false);
@@ -159,6 +161,7 @@ export const App: React.FC = () => {
     removeWire,
     setActiveTool,
     cancelWire,
+    cancelComponentDrag,
     undo,
     redo,
     setCommandPaletteOpen,

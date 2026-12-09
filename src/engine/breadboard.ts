@@ -1,4 +1,4 @@
-import { HoleId, PlacedComponent, Wire, ComponentDefinition } from './types';
+import { DmmState, HoleId, OscilloscopeState, PlacedComponent, Wire, ComponentDefinition } from './types';
 
 export const BREADBOARD_COLS = 63;
 export const ROW_LETTERS = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'] as const;
@@ -359,6 +359,182 @@ export function findNearestFreePlacement(
     }
   }
   return null;
+}
+
+/**
+ * Arranges all placed components into clean, non-overlapping breadboard rows (preserving
+ * DIP straddling rows and top/bottom halves) while remapping wires & probes to keep
+ * all electrical connections intact.
+ */
+export function computeTidyLayout(
+  components: PlacedComponent[],
+  wires: Wire[],
+  dmm: DmmState,
+  scope: OscilloscopeState,
+  componentDefs: Record<string, ComponentDefinition>
+): {
+  components: PlacedComponent[];
+  wires: Wire[];
+  dmm: DmmState;
+  scope: OscilloscopeState;
+} {
+  if (components.length === 0) {
+    return { components: [], wires: [...wires], dmm: { ...dmm }, scope: { ...scope } };
+  }
+
+  // Record original strip-to-pin associations BEFORE moving anything
+  const oldPinByStrip = new Map<string, { compId: string; pinId: string }[]>();
+  const oldPinHoleMap = new Map<string, HoleId>();
+  const oldStripToPinPairs = new Map<string, { compId: string; pinId: string }[]>();
+
+  for (const comp of components) {
+    const def = componentDefs[comp.type];
+    if (!def) continue;
+    const pinHoles = getComponentPinHoles(comp, def);
+    for (const [pinId, hole] of Object.entries(pinHoles)) {
+      oldPinHoleMap.set(`${comp.id}:${pinId}`, hole);
+      const strip = getIntrinsicStripKey(hole);
+      const list = oldPinByStrip.get(strip) ?? [];
+      list.push({ compId: comp.id, pinId });
+      oldPinByStrip.set(strip, list);
+      oldStripToPinPairs.set(strip, list);
+    }
+  }
+
+  // Sort components cleanly: DIPs first (central trench row 4), then top half (row<5), then bottom half (row>=5)
+  const dips = components.filter((c) => componentDefs[c.type]?.isDip).sort((a, b) => a.col - b.col);
+  const tops = components
+    .filter((c) => !componentDefs[c.type]?.isDip && c.row < 5)
+    .sort((a, b) => a.col - b.col || a.row - b.row);
+  const bots = components
+    .filter((c) => !componentDefs[c.type]?.isDip && c.row >= 5)
+    .sort((a, b) => a.col - b.col || a.row - b.row);
+
+  const placed: PlacedComponent[] = [];
+  let occupancy = buildOccupancyIndex(placed, componentDefs);
+
+  const placeInPreferredRows = (comp: PlacedComponent, preferredRows: number[]) => {
+    const def = componentDefs[comp.type];
+    if (!def) return;
+    // Normalize rotation to 0 if needed? Preserve user's rotation cleanly
+    for (const r of preferredRows) {
+      for (let c = 3; c <= BREADBOARD_COLS; c++) {
+        const clamped = clampComponentAnchor(c, r, comp.rotation, def);
+        if (clamped.col !== c || clamped.row !== r) continue;
+        const cand = { ...comp, col: clamped.col, row: clamped.row };
+        if (!findComponentOverlap(cand, placed, componentDefs, occupancy)) {
+          placed.push(cand);
+          occupancy = buildOccupancyIndex(placed, componentDefs);
+          return;
+        }
+      }
+    }
+    const fallback = findNearestFreePlacement(comp, 3, preferredRows[0] ?? 2, placed, componentDefs, occupancy);
+    const nextComp = fallback ? { ...comp, col: fallback.col, row: fallback.row } : { ...comp };
+    placed.push(nextComp);
+    occupancy = buildOccupancyIndex(placed, componentDefs);
+  };
+
+  for (const c of dips) placeInPreferredRows(c, [4]);
+  for (const c of tops) placeInPreferredRows(c, [2, 0, 7, 9]);
+  for (const c of bots) placeInPreferredRows(c, [7, 9, 2, 0]);
+
+  // Preserve exact original component array order for UI stability
+  const placedMap = new Map(placed.map((c) => [c.id, c]));
+  const finalComponents = components.map((c) => placedMap.get(c.id) ?? c);
+
+  // Build new pin hole map + free hole allocator on each component's new column strip
+  const newPinHoleMap = new Map<string, HoleId>();
+  const usedStripRows = new Map<string, Set<number>>();
+
+  for (const comp of finalComponents) {
+    const def = componentDefs[comp.type];
+    if (!def) continue;
+    const pins = getComponentPinHoles(comp, def);
+    for (const [pinId, hole] of Object.entries(pins)) {
+      newPinHoleMap.set(`${comp.id}:${pinId}`, hole);
+      const parsed = parseMainHoleId(hole);
+      if (parsed) {
+        const sKey = getIntrinsicStripKey(hole);
+        const set = usedStripRows.get(sKey) ?? new Set<number>();
+        set.add(parsed.row);
+        usedStripRows.set(sKey, set);
+      }
+    }
+  }
+
+  const pickHoleInPinStrip = (compId: string, pinId: string): HoleId | null => {
+    const pinHole = newPinHoleMap.get(`${compId}:${pinId}`);
+    if (!pinHole) return null;
+    const parsed = parseMainHoleId(pinHole);
+    if (!parsed) return pinHole;
+    const sKey = getIntrinsicStripKey(pinHole);
+    const used = usedStripRows.get(sKey) ?? new Set<number>();
+    const rowStart = parsed.row < 5 ? 0 : 5;
+    for (let r = rowStart; r < rowStart + 5; r++) {
+      if (!used.has(r)) {
+        used.add(r);
+        usedStripRows.set(sKey, used);
+        return makeMainHoleId(parsed.col, r);
+      }
+    }
+    return pinHole;
+  };
+
+  const remapHole = (oldHole: HoleId): HoleId => {
+    const oldStrip = getIntrinsicStripKey(oldHole);
+    const pinOwners = oldPinByStrip.get(oldStrip);
+    if (!pinOwners || pinOwners.length === 0) return oldHole;
+    const owner = pinOwners[0];
+    return pickHoleInPinStrip(owner.compId, owner.pinId) ?? oldHole;
+  };
+
+  // Remap existing wires
+  const remappedWires: Wire[] = wires.map((w) => ({
+    ...w,
+    from: remapHole(w.from),
+    to: remapHole(w.to),
+  }));
+
+  // If multiple component pins previously shared a single breadboard strip directly (without a wire),
+  // add a jumper wire if moving placed them onto different strips
+  for (const [, pairs] of oldStripToPinPairs.entries()) {
+    if (pairs.length < 2) continue;
+    const base = pairs[0];
+    for (let i = 1; i < pairs.length; i++) {
+      const other = pairs[i];
+      const hA = newPinHoleMap.get(`${base.compId}:${base.pinId}`);
+      const hB = newPinHoleMap.get(`${other.compId}:${other.pinId}`);
+      if (hA && hB && getIntrinsicStripKey(hA) !== getIntrinsicStripKey(hB)) {
+        const from = pickHoleInPinStrip(base.compId, base.pinId) ?? hA;
+        const to = pickHoleInPinStrip(other.compId, other.pinId) ?? hB;
+        remappedWires.push({
+          id: `w-tidy-${base.compId}-${other.compId}-${i}`,
+          from,
+          to,
+          color: '#22c55e',
+        });
+      }
+    }
+  }
+
+  const nextDmm: DmmState = {
+    ...dmm,
+    redProbe: dmm.redProbe ? remapHole(dmm.redProbe) : null,
+    blackProbe: dmm.blackProbe ? remapHole(dmm.blackProbe) : null,
+  };
+  const nextScope: OscilloscopeState = {
+    ...scope,
+    ch1Probe: scope.ch1Probe ? remapHole(scope.ch1Probe) : null,
+    ch2Probe: scope.ch2Probe ? remapHole(scope.ch2Probe) : null,
+  };
+
+  return {
+    components: finalComponents,
+    wires: remappedWires,
+    dmm: nextDmm,
+    scope: nextScope,
+  };
 }
 
 /**

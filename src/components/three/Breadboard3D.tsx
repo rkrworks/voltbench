@@ -1,7 +1,13 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { COMPONENT_LIBRARY } from '../../data/components';
-import { BREADBOARD_COLS, getComponentPinHoles, parseMainHoleId, parseRailHoleId } from '../../engine/breadboard';
+import {
+  BREADBOARD_COLS,
+  getComponentPinHoles,
+  makeMainHoleId,
+  parseMainHoleId,
+  parseRailHoleId,
+} from '../../engine/breadboard';
 import { getResistorColorBands } from '../../engine/colorCode';
 import { HoleId } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
@@ -27,6 +33,22 @@ function holeToWorld3D(holeId: HoleId): THREE.Vector3 {
   return new THREE.Vector3(0, 0.26, 0);
 }
 
+function worldXZToNearestMainHole(wx: number, wz: number): { col: number; row: number } {
+  const col = Math.max(
+    1,
+    Math.min(BREADBOARD_COLS, Math.round(wx / PITCH + (BREADBOARD_COLS + 1) / 2))
+  );
+  let row: number;
+  if (wz < 0) {
+    // -0.35 - (4 - row) * PITCH = wz -> row = 4 + (wz + 0.35) / PITCH
+    row = Math.max(0, Math.min(4, Math.round(4 + (wz + 0.35) / PITCH)));
+  } else {
+    // 0.35 + (row - 5) * PITCH = wz -> row = 5 + (wz - 0.35) / PITCH
+    row = Math.max(5, Math.min(9, Math.round(5 + (wz - 0.35) / PITCH)));
+  }
+  return { col, row };
+}
+
 function disposeGroupResources(group: THREE.Group) {
   group.traverse((obj) => {
     if (obj instanceof THREE.Mesh) {
@@ -46,10 +68,32 @@ function disposeGroupResources(group: THREE.Group) {
  */
 const Breadboard3D: React.FC = () => {
   const containerRef = useRef<HTMLDivElement | null>(null);
-  const { components, wires, simulation, selectedComponentId, dmm, scope, selectComponent, theme } =
-    useLabStore();
+  const {
+    components,
+    wires,
+    simulation,
+    selectedComponentId,
+    dmm,
+    scope,
+    selectComponent,
+    beginComponentDrag,
+    moveComponent,
+    commitComponentDrag,
+    cancelComponentDrag,
+    pushToast,
+    theme,
+  } = useLabStore();
   const [orbit, setOrbit] = useState({ theta: 0.25, phi: 0.85, radius: 13.5 });
   const dragRef = useRef<{ active: boolean; x: number; y: number }>({ active: false, x: 0, y: 0 });
+  const compDragRef = useRef<{
+    compId: string;
+    grabOffX: number;
+    grabOffZ: number;
+    blocked: boolean;
+  } | null>(null);
+  const [dragging3DStatus, setDragging3DStatus] = useState<'idle' | 'ok' | 'blocked'>('idle');
+  const raycasterRef = useRef(new THREE.Raycaster());
+  const boardPlaneRef = useRef(new THREE.Plane(new THREE.Vector3(0, 1, 0), -0.26));
   const sceneObjectsRef = useRef<{
     renderer?: THREE.WebGLRenderer;
     scene?: THREE.Scene;
@@ -190,8 +234,20 @@ const Breadboard3D: React.FC = () => {
     };
     renderer.domElement.addEventListener('click', onClick);
 
+    // Escape cancels 3D component drag
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape' && compDragRef.current) {
+        ev.preventDefault();
+        cancelComponentDrag();
+        compDragRef.current = null;
+        setDragging3DStatus('idle');
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+
     return () => {
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('keydown', onKeyDown);
       renderer.domElement.removeEventListener('click', onClick);
       disposeGroupResources(dynamicGroup);
       disposeGroupResources(staticGroup);
@@ -199,7 +255,7 @@ const Breadboard3D: React.FC = () => {
     };
     // Intentionally initialize WebGL once on mount; theme updates are handled in place below
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectComponent]);
+  }, [selectComponent, cancelComponentDrag]);
 
   // Update theme colors in place without destroying WebGL context
   useEffect(() => {
@@ -476,9 +532,69 @@ const Breadboard3D: React.FC = () => {
       className="relative h-full w-full overflow-hidden bg-bench-bg select-none touch-none"
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
+        const { renderer, camera, dynamicGroup } = sceneObjectsRef.current;
+        if (e.button === 0 && !e.shiftKey && renderer && camera && dynamicGroup) {
+          const rect = renderer.domElement.getBoundingClientRect();
+          const ndc = new THREE.Vector2(
+            ((e.clientX - rect.left) / rect.width) * 2 - 1,
+            -((e.clientY - rect.top) / rect.height) * 2 + 1
+          );
+          raycasterRef.current.setFromCamera(ndc, camera);
+          const hits = raycasterRef.current.intersectObjects(dynamicGroup.children, true);
+          let hitCompId: string | null = null;
+          for (const h of hits) {
+            let obj: THREE.Object3D | null = h.object;
+            while (obj) {
+              if (obj.userData?.componentId) {
+                hitCompId = obj.userData.componentId as string;
+                break;
+              }
+              obj = obj.parent;
+            }
+            if (hitCompId) break;
+          }
+          if (hitCompId) {
+            const comp = useLabStore.getState().components.find((c) => c.id === hitCompId);
+            const planeHit = new THREE.Vector3();
+            if (comp && raycasterRef.current.ray.intersectPlane(boardPlaneRef.current, planeHit)) {
+              const anchorW = holeToWorld3D(makeMainHoleId(comp.col, comp.row));
+              selectComponent(comp.id);
+              beginComponentDrag(comp.id);
+              compDragRef.current = {
+                compId: comp.id,
+                grabOffX: planeHit.x - anchorW.x,
+                grabOffZ: planeHit.z - anchorW.z,
+                blocked: false,
+              };
+              setDragging3DStatus('ok');
+              return;
+            }
+          }
+        }
         dragRef.current = { active: true, x: e.clientX, y: e.clientY };
       }}
       onPointerMove={(e) => {
+        if (compDragRef.current) {
+          const { renderer, camera } = sceneObjectsRef.current;
+          if (!renderer || !camera) return;
+          const rect = renderer.domElement.getBoundingClientRect();
+          const ndc = new THREE.Vector2(
+            ((e.clientX - rect.left) / rect.width) * 2 - 1,
+            -((e.clientY - rect.top) / rect.height) * 2 + 1
+          );
+          raycasterRef.current.setFromCamera(ndc, camera);
+          const planeHit = new THREE.Vector3();
+          if (raycasterRef.current.ray.intersectPlane(boardPlaneRef.current, planeHit)) {
+            const target = worldXZToNearestMainHole(
+              planeHit.x - compDragRef.current.grabOffX,
+              planeHit.z - compDragRef.current.grabOffZ
+            );
+            const ok = moveComponent(compDragRef.current.compId, target.col, target.row, true);
+            compDragRef.current.blocked = !ok;
+            setDragging3DStatus(ok ? 'ok' : 'blocked');
+          }
+          return;
+        }
         if (!dragRef.current.active) return;
         const dx = e.clientX - dragRef.current.x;
         const dy = e.clientY - dragRef.current.y;
@@ -490,6 +606,14 @@ const Breadboard3D: React.FC = () => {
         }));
       }}
       onPointerUp={(e) => {
+        if (compDragRef.current) {
+          if (compDragRef.current.blocked) {
+            pushToast('warning', '3D drop rejected on overlap — kept last valid hole.');
+          }
+          commitComponentDrag();
+          compDragRef.current = null;
+          setDragging3DStatus('idle');
+        }
         dragRef.current.active = false;
         if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
           try {
@@ -500,6 +624,11 @@ const Breadboard3D: React.FC = () => {
         }
       }}
       onPointerCancel={() => {
+        if (compDragRef.current) {
+          cancelComponentDrag();
+          compDragRef.current = null;
+          setDragging3DStatus('idle');
+        }
         dragRef.current.active = false;
       }}
       onWheel={(e) => {
@@ -510,8 +639,13 @@ const Breadboard3D: React.FC = () => {
       }}
     >
       <div ref={containerRef} className="h-full w-full" />
-      <div className="pointer-events-none absolute bottom-3 left-3 rounded-sharp border border-bench-border bg-bench-surface/90 px-3 py-1.5 font-mono text-[11px] text-bench-muted">
-        3D Synchronized View • Drag to Orbit • Wheel to Zoom • Click Component to Inspect
+      <div className="pointer-events-none absolute bottom-3 left-3 flex items-center gap-2 rounded-sharp border border-bench-border bg-bench-surface/90 px-3 py-1.5 font-mono text-[11px] text-bench-muted">
+        <span>3D Synchronized View • Drag Component: Move • Drag Empty/Shift: Orbit • Wheel: Zoom</span>
+        {dragging3DStatus === 'blocked' && (
+          <span className="rounded-sharp bg-bench-danger/20 px-1.5 py-0.5 font-semibold text-bench-danger">
+            OVERLAP REJECTED
+          </span>
+        )}
       </div>
     </div>
   );

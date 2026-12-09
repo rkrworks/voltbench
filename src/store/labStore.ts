@@ -5,6 +5,7 @@ import { EXPERIMENT_QUIZZES } from '../data/quizzes';
 import {
   buildOccupancyIndex,
   clampComponentAnchor,
+  computeTidyLayout,
   findComponentOverlap,
   findNearestFreePlacement,
 } from '../engine/breadboard';
@@ -386,6 +387,7 @@ interface LabState {
   commitComponentDrag: () => void;
   cancelComponentDrag: () => void;
   rotateComponent: (id: string) => boolean;
+  tidyLayout: () => void;
   updateComponentProps: (id: string, patch: Partial<ComponentProperties>) => void;
   removeComponent: (id: string) => void;
 
@@ -895,6 +897,31 @@ export const useLabStore = create<LabState>((set, get) => {
       }
       s.pushToast('warning', `Cannot rotate ${target.label}: every 90° orientation overlaps another component.`);
       return false;
+    },
+
+    tidyLayout: () => {
+      const s = get();
+      if (s.components.length === 0) return;
+      const past = pushHistory();
+      const tidied = computeTidyLayout(s.components, s.wires, s.dmm, s.scope, COMPONENT_LIBRARY);
+      const circuitPatch = buildCircuitPatch(
+        tidied.components,
+        tidied.wires,
+        s.psu,
+        s.fg,
+        tidied.dmm,
+        tidied.scope,
+        s.myrio
+      );
+      set({
+        past,
+        future: [],
+        dragSession: null,
+        dmm: tidied.dmm,
+        scope: tidied.scope,
+        ...circuitPatch,
+      });
+      s.pushToast('success', 'Tidied layout into non-overlapping rows while keeping connections intact.');
     },
 
     updateComponentProps: (id, patch) => {
