@@ -671,8 +671,11 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           const nC = fm === 'swapped_bc' ? n('b') : n('c');
           const nB = fm === 'swapped_bc' ? n('c') : n('b');
           const nE = n('e');
-          if (fm === 'open') {
-            stampConductance(A, nC, nE, 1e-10);
+          const pol = comp.type === 'bjt_npn' ? 1 : -1;
+
+          if (fm === 'open' || fm === 'open_base') {
+            stampConductance(A, nC, nE, fm === 'open' ? 1e-10 : 1e-9);
+            if (fm === 'open_base') stampConductance(A, nB, nE, 1e-10);
             break;
           }
           if (fm === 'short') {
@@ -680,34 +683,16 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
             stampConductance(A, nB, nE, 1 / 0.2);
             break;
           }
-          if (fm === 'open_base') {
-            stampConductance(A, nC, nE, 1e-9);
-            stampConductance(A, nB, nE, 1e-10);
-            break;
-          }
-          if (fm === 'open_collector') {
-            const isNpn = comp.type === 'bjt_npn';
-            const pol = isNpn ? 1 : -1;
-            const vbe = pol * (getV(nB) - getV(nE));
-            const dBE = evalDiodeIV(vbe, 1e-14, 1.05);
-            stampConductance(A, nB, nE, dBE.g);
-            stampCurrent(z, nB, nE, pol * (dBE.current - dBE.g * vbe));
-            stampConductance(A, nC, nE, 1e-10);
-            break;
-          }
-          if (fm === 'open_emitter') {
-            const isNpn = comp.type === 'bjt_npn';
-            const pol = isNpn ? 1 : -1;
-            const vbc = pol * (getV(nB) - getV(nC));
-            const dBC = evalDiodeIV(vbc, 1e-14, 1.05);
-            stampConductance(A, nB, nC, dBC.g);
-            stampCurrent(z, nB, nC, pol * (dBC.current - dBC.g * vbc));
+          if (fm === 'open_collector' || fm === 'open_emitter') {
+            const nOther = fm === 'open_collector' ? nE : nC;
+            const vJunc = pol * (getV(nB) - getV(nOther));
+            const dJ = evalDiodeIV(vJunc, 1e-14, 1.05);
+            stampConductance(A, nB, nOther, dJ.g);
+            stampCurrent(z, nB, nOther, pol * (dJ.current - dJ.g * vJunc));
             stampConductance(A, nC, nE, 1e-10);
             break;
           }
 
-          const isNpn = comp.type === 'bjt_npn';
-          const pol = isNpn ? 1 : -1;
           const betaF = comp.props.beta ?? 110;
 
           const vbe = pol * (getV(nB) - getV(nE));

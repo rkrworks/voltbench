@@ -13,9 +13,9 @@ voltbench/
 └── src/
     ├── engine/
     │   ├── types.ts            # Domain types: breadboard, faults, MNA solver, 5 features
-    │   ├── breadboard.ts       # 840-point Union-Find netlist, pin rotation & edge clamping
+    │   ├── breadboard.ts       # 840-point Union-Find netlist, footprint occupancy, tidy & bounds
     │   ├── colorCode.ts        # EIA 4-band resistor & 3-digit cap/inductor codecs
-    │   ├── solver.ts           # MNA + damped Newton-Raphson + Backward Euler + DMM/CRO
+    │   ├── solver.ts           # MNA + damped Newton-Raphson + Backward Euler + NE555 + DMM/CRO
     │   ├── verifier.ts         # Smart circuit verification & 6 graded challenges
     │   ├── notebook.ts         # Feature 1: Lab notebook aggregation & derived formulas
     │   ├── faultLab.ts         # Feature 2: 11 fault scenarios, preset builder & grading
@@ -23,7 +23,7 @@ voltbench/
     │   ├── versioning.ts       # Feature 4: Snapshot diffing + JSON circuit backup/restore
     │   ├── progress.ts         # Feature 5: Streaks, weak areas & Practical Exam simulator
     │   ├── solver.test.ts      # 14 core electrical & 13-lab verification tests
-    │   └── features.test.ts    # 13 regression, store CRUD, DMM/pin, and Feature 1–5 tests
+    │   └── features.test.ts    # 30 Part A–C, footprint/drag/tidy, CRUD, DMM & Feature 1–5 tests
     ├── data/
     │   ├── components.ts       # 32 electronic components with pinouts & CBIT parts
     │   ├── experiments.ts      # Complete 13-experiment CBIT R-26 database + altPresets

@@ -198,7 +198,12 @@ export const InstrumentsPanel: React.FC = () => {
         </div>
 
         {/* Backlit LCD Display */}
-        <div className="rounded-sharp border border-bench-border bg-[#0b1514] px-3 py-2 text-right font-mono tabular-nums">
+        <div
+          role="status"
+          aria-live="polite"
+          aria-label={`Multimeter reading ${simulation.dmm.display}`}
+          className="rounded-sharp border border-bench-border bg-[#0b1514] px-3 py-2 text-right font-mono tabular-nums"
+        >
           <div className="flex items-center justify-between text-[10px] text-teal-400/80">
             <span>SIMULATED</span>
             <span>
@@ -218,12 +223,13 @@ export const InstrumentsPanel: React.FC = () => {
         )}
 
         {/* Mode Rotary Selector Buttons */}
-        <div className="mt-2 grid grid-cols-5 gap-1">
+        <div role="radiogroup" aria-label="Digital Multimeter Mode" className="mt-2 grid grid-cols-5 gap-1">
           {DMM_MODES.map((m) => (
             <button
               key={m}
               onClick={() => updateDmm({ mode: m })}
               aria-pressed={dmm.mode === m}
+              aria-label={`DMM mode ${m}`}
               className={`rounded-sharp border py-1 font-mono text-[10px] font-medium transition-colors ${
                 dmm.mode === m
                   ? 'border-bench-accent bg-bench-accent text-white'
@@ -240,6 +246,7 @@ export const InstrumentsPanel: React.FC = () => {
           <button
             onClick={() => setActiveTool(activeTool === 'probe_red' ? 'select' : 'probe_red')}
             aria-pressed={activeTool === 'probe_red'}
+            aria-label="Place DMM Red positive probe on breadboard"
             className={`flex-1 rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
               activeTool === 'probe_red'
                 ? 'border-red-600 bg-red-600 text-white'
@@ -251,6 +258,7 @@ export const InstrumentsPanel: React.FC = () => {
           <button
             onClick={() => setActiveTool(activeTool === 'probe_black' ? 'select' : 'probe_black')}
             aria-pressed={activeTool === 'probe_black'}
+            aria-label="Place DMM Black negative probe on breadboard"
             className={`flex-1 rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
               activeTool === 'probe_black'
                 ? 'border-slate-600 bg-slate-700 text-white'
@@ -281,6 +289,7 @@ export const InstrumentsPanel: React.FC = () => {
           <button
             onClick={() => updatePsu({ enabled: !psu.enabled })}
             aria-pressed={psu.enabled}
+            aria-label="Toggle DC Power Supply Main Output"
             className={`rounded-sharp px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
               psu.enabled
                 ? 'bg-emerald-600 text-white'
@@ -369,6 +378,7 @@ export const InstrumentsPanel: React.FC = () => {
             <button
               onClick={() => updatePsu({ dualRailEnabled: !psu.dualRailEnabled })}
               aria-pressed={psu.dualRailEnabled}
+              aria-label="Toggle plus-minus 15 volt dual rail supply"
               className={`rounded-sharp border px-2 py-1 font-mono text-[10px] font-medium ${
                 psu.dualRailEnabled
                   ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
@@ -380,6 +390,7 @@ export const InstrumentsPanel: React.FC = () => {
             <button
               onClick={() => updatePsu({ acTransformerEnabled: !psu.acTransformerEnabled })}
               aria-pressed={psu.acTransformerEnabled}
+              aria-label="Toggle 9-0-9V 50Hz AC Transformer"
               className={`rounded-sharp border px-2 py-1 font-mono text-[10px] font-medium ${
                 psu.acTransformerEnabled
                   ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
@@ -402,6 +413,7 @@ export const InstrumentsPanel: React.FC = () => {
           <div className="flex items-center gap-1">
             <button
               onClick={autoScaleScope}
+              aria-label="Auto-scale CRO vertical and timebase divisions"
               className="rounded-sharp border border-bench-border px-1.5 py-0.5 font-mono text-[10px] text-bench-muted hover:text-bench-ink"
               title="Auto-scale V/div & Time/div"
             >
@@ -410,6 +422,7 @@ export const InstrumentsPanel: React.FC = () => {
             </button>
             <button
               onClick={() => updateScope({ paused: !scope.paused })}
+              aria-pressed={scope.paused}
               className={`rounded-sharp border px-1.5 py-0.5 font-mono text-[10px] ${
                 scope.paused
                   ? 'border-amber-500 bg-amber-500/15 text-bench-amber'
@@ -423,6 +436,7 @@ export const InstrumentsPanel: React.FC = () => {
             <button
               onClick={() => updateScope({ xyMode: !scope.xyMode })}
               aria-pressed={scope.xyMode}
+              aria-label="Toggle CRO X-Y Lissajous mode"
               className={`rounded-sharp border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
                 scope.xyMode
                   ? 'border-amber-500 bg-amber-500/15 text-bench-amber'
@@ -434,6 +448,7 @@ export const InstrumentsPanel: React.FC = () => {
             <button
               onClick={() => updateScope({ enabled: !scope.enabled })}
               aria-pressed={scope.enabled}
+              aria-label="Toggle Dual-Trace CRO Power"
               className={`rounded-sharp px-2 py-0.5 font-mono text-[10px] font-semibold ${
                 scope.enabled ? 'bg-emerald-600 text-white' : 'bg-bench-elevated text-bench-muted'
               }`}
@@ -447,6 +462,8 @@ export const InstrumentsPanel: React.FC = () => {
           ref={scopeCanvasRef}
           width={290}
           height={156}
+          role="img"
+          aria-label={scope.enabled ? `Oscilloscope screen showing CH1 ${simulation.scope.ch1Vpp.toFixed(1)}Vpp and CH2 ${simulation.scope.ch2Vpp.toFixed(1)}Vpp` : 'Oscilloscope standby screen'}
           className="w-full rounded-sharp border border-bench-border"
         />
 
@@ -536,6 +553,8 @@ export const InstrumentsPanel: React.FC = () => {
               <button
                 key={`c1-${c}`}
                 onClick={() => updateScope({ ch1Coupling: c })}
+                aria-pressed={scope.ch1Coupling === c}
+                aria-label={`CH1 ${c} coupling`}
                 className={`flex-1 rounded-sharp border py-0.5 font-mono text-[9.5px] ${
                   scope.ch1Coupling === c
                     ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
@@ -551,6 +570,8 @@ export const InstrumentsPanel: React.FC = () => {
               <button
                 key={`c2-${c}`}
                 onClick={() => updateScope({ ch2Coupling: c })}
+                aria-pressed={scope.ch2Coupling === c}
+                aria-label={`CH2 ${c} coupling`}
                 className={`flex-1 rounded-sharp border py-0.5 font-mono text-[9.5px] ${
                   scope.ch2Coupling === c
                     ? 'border-amber-500 bg-amber-500/15 text-bench-amber'
@@ -567,6 +588,7 @@ export const InstrumentsPanel: React.FC = () => {
           <button
             onClick={() => setActiveTool(activeTool === 'scope_ch1' ? 'select' : 'scope_ch1')}
             aria-pressed={activeTool === 'scope_ch1'}
+            aria-label="Attach Oscilloscope Channel 1 probe"
             className={`rounded-sharp border px-2 py-1 text-[11px] font-medium ${
               activeTool === 'scope_ch1'
                 ? 'border-teal-600 bg-teal-600 text-white'
@@ -578,6 +600,7 @@ export const InstrumentsPanel: React.FC = () => {
           <button
             onClick={() => setActiveTool(activeTool === 'scope_ch2' ? 'select' : 'scope_ch2')}
             aria-pressed={activeTool === 'scope_ch2'}
+            aria-label="Attach Oscilloscope Channel 2 probe"
             className={`rounded-sharp border px-2 py-1 text-[11px] font-medium ${
               activeTool === 'scope_ch2'
                 ? 'border-amber-600 bg-amber-600 text-white'
@@ -599,6 +622,7 @@ export const InstrumentsPanel: React.FC = () => {
           <button
             onClick={() => updateFg({ enabled: !fg.enabled })}
             aria-pressed={fg.enabled}
+            aria-label="Toggle Function Generator Output"
             className={`rounded-sharp px-2 py-0.5 font-mono text-[10px] font-semibold ${
               fg.enabled ? 'bg-emerald-600 text-white' : 'bg-bench-elevated text-bench-muted'
             }`}
@@ -607,12 +631,13 @@ export const InstrumentsPanel: React.FC = () => {
           </button>
         </div>
 
-        <div className="grid grid-cols-4 gap-1">
+        <div role="radiogroup" aria-label="Function Generator Waveform" className="grid grid-cols-4 gap-1">
           {WAVEFORMS.map((wf) => (
             <button
               key={wf}
               onClick={() => updateFg({ waveform: wf })}
               aria-pressed={fg.waveform === wf}
+              aria-label={`Waveform ${wf}`}
               className={`rounded-sharp border py-1 text-[10px] capitalize ${
                 fg.waveform === wf
                   ? 'border-bench-accent bg-bench-accent text-white'
@@ -748,7 +773,8 @@ export const InstrumentsPanel: React.FC = () => {
                   </span>
                   <button
                     onClick={() => setUartLog([])}
-                    className="text-[9px] text-slate-400 hover:text-white"
+                    aria-label="Clear HC-05 UART terminal log"
+                    className="text-[9px] text-slate-300 hover:text-white"
                   >
                     Clear
                   </button>

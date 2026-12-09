@@ -7,15 +7,15 @@
   --surface: #ffffff;
   --panel: #fbfbfa;
   --elevated: #f1f1ed;
-  --border: rgba(20, 24, 31, 0.12);
-  --border-strong: rgba(20, 24, 31, 0.24);
-  --ink: #14181f;
-  --muted: #525b68;
+  --border: rgba(20, 24, 31, 0.14);
+  --border-strong: rgba(20, 24, 31, 0.28);
+  --ink: #111827;
+  --muted: #4b5563;
   --accent: #0f766e;
   --accent-hover: #0d9488;
-  --accent-soft: rgba(15, 118, 110, 0.1);
-  --amber: #b45309;
-  --danger: #dc2626;
+  --accent-soft: rgba(15, 118, 110, 0.11);
+  --amber: #92400e;
+  --danger: #b91c1c;
   --success: #15803d;
 }
 
@@ -24,16 +24,16 @@
   --surface: #12161e;
   --panel: #151a23;
   --elevated: #1c222e;
-  --border: rgba(235, 240, 247, 0.1);
-  --border-strong: rgba(235, 240, 247, 0.2);
+  --border: rgba(235, 240, 247, 0.12);
+  --border-strong: rgba(235, 240, 247, 0.24);
   --ink: #edf1f7;
-  --muted: #94a0b2;
+  --muted: #a3b0c2;
   --accent: #14b8a6;
   --accent-hover: #2dd4bf;
   --accent-soft: rgba(20, 184, 166, 0.14);
-  --amber: #f59e0b;
-  --danger: #ef4444;
-  --success: #22c55e;
+  --amber: #fbbf24;
+  --danger: #f87171;
+  --success: #4ade80;
 }
 
 * {
@@ -73,10 +73,10 @@ body,
   background: var(--muted);
 }
 
-/* Focus ring per design system */
+/* Focus ring per design system (high-contrast keyboard focus) */
 :focus-visible {
   outline: 2px solid var(--accent);
-  outline-offset: 1px;
+  outline-offset: 2px;
 }
 
 /* Skip link for keyboard navigation */
