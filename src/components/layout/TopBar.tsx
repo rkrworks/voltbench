@@ -12,6 +12,7 @@ import {
   GitBranch,
   GitCompare,
   GraduationCap,
+  HelpCircle,
   LineChart,
   Monitor,
   Moon,
@@ -69,6 +70,7 @@ export const TopBar: React.FC = () => {
     past,
     future,
     setCommandPaletteOpen,
+    openTutorial,
     activeFaultSession,
     activeExam,
   } = useLabStore();
@@ -297,6 +299,16 @@ export const TopBar: React.FC = () => {
             </button>
           </>
         )}
+
+        <button
+          onClick={() => openTutorial(0)}
+          className="flex items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 font-medium text-bench-ink hover:border-bench-accent"
+          title="Open Step-by-Step Interactive Tutorial"
+          aria-label="Open Tutorial"
+        >
+          <HelpCircle className="h-3.5 w-3.5 text-bench-accent" />
+          <span className="hidden lg:inline">Tutorial</span>
+        </button>
 
         <button
           onClick={() => setCommandPaletteOpen(true)}

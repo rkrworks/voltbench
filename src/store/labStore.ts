@@ -171,6 +171,16 @@ const STORAGE_PROGRESS_KEY = 'voltbench_progress_v1';
 const STORAGE_CHALLENGES_KEY = 'voltbench_completed_challenges_v1';
 const STORAGE_PANELS_KEY = 'voltbench_panel_sizes_v1';
 const STORAGE_QUALITY3D_KEY = 'voltbench_quality3d_v1';
+const STORAGE_TUTORIAL_SEEN_KEY = 'voltbench_tutorial_seen_v1';
+
+function shouldAutoOpenTutorial(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return localStorage.getItem(STORAGE_TUTORIAL_SEEN_KEY) !== 'true';
+  } catch {
+    return false;
+  }
+}
 
 function loadSavedQuality3D(): Quality3D {
   try {
@@ -356,6 +366,10 @@ interface LabState {
   replicateWrongHint: string | null;
   wiringDiff: NetlistDiff | null;
 
+  // Interactive Tutorial
+  tutorialOpen: boolean;
+  tutorialStepIndex: number;
+
   // Observations & Saved Circuits
   observations: Record<string, ObservationRow[]>;
   savedCircuits: SavedCircuit[];
@@ -481,6 +495,9 @@ interface LabState {
   runCheckMyWiring: () => void;
   exportExamSheet: () => void;
   clearWiringDiff: () => void;
+  openTutorial: (stepIndex?: number) => void;
+  setTutorialStepIndex: (idx: number) => void;
+  closeTutorial: (markSeen?: boolean) => void;
 
   pushToast: (type: ToastItem['type'], message: string) => void;
   dismissToast: (id: string) => void;
@@ -625,6 +642,8 @@ export const useLabStore = create<LabState>((set, get) => {
     replicateSkippedSteps: [],
     replicateWrongHint: null,
     wiringDiff: null,
+    tutorialOpen: shouldAutoOpenTutorial(),
+    tutorialStepIndex: 0,
 
     observations: safeLoadJson<Record<string, ObservationRow[]>>(STORAGE_OBS_KEY, {}),
     savedCircuits: safeLoadJson<SavedCircuit[]>(STORAGE_SAVED_KEY, []),
@@ -1284,6 +1303,22 @@ export const useLabStore = create<LabState>((set, get) => {
       }
       setTimeout(() => URL.revokeObjectURL(url), 10000);
       s.pushToast('success', `Exam Sheet generated for Exp ${exp.number} (Print → Save as PDF).`);
+    },
+
+    openTutorial: (stepIndex = 0) =>
+      set({ tutorialOpen: true, tutorialStepIndex: stepIndex }),
+
+    setTutorialStepIndex: (tutorialStepIndex) => set({ tutorialStepIndex }),
+
+    closeTutorial: (markSeen = true) => {
+      if (markSeen) {
+        try {
+          localStorage.setItem(STORAGE_TUTORIAL_SEEN_KEY, 'true');
+        } catch {
+          // ignore
+        }
+      }
+      set({ tutorialOpen: false });
     },
 
     runCheckCircuit: () => {

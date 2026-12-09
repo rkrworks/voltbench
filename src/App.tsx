@@ -3,6 +3,7 @@ import { BreadboardCanvas } from './components/breadboard/BreadboardCanvas';
 import { SchematicView } from './components/breadboard/SchematicView';
 import { TopBar } from './components/layout/TopBar';
 import { CommandPalette } from './components/modals/CommandPalette';
+import { TutorialModal } from './components/modals/TutorialModal';
 import { BottomPanel } from './components/panels/BottomPanel';
 import { LeftSidebar } from './components/panels/LeftSidebar';
 import { RightSidebar } from './components/panels/RightSidebar';
@@ -51,6 +52,7 @@ export const App: React.FC = () => {
     undo,
     redo,
     setCommandPaletteOpen,
+    tutorialOpen,
     recordStudySeconds,
   } = useLabStore();
 
@@ -131,7 +133,7 @@ export const App: React.FC = () => {
       }
 
       // Single-letter shortcuts only when no modifier keys are pressed and on Bench view
-      if (e.ctrlKey || e.metaKey || e.altKey || workspaceView !== 'bench') return;
+      if (e.ctrlKey || e.metaKey || e.altKey || workspaceView !== 'bench' || tutorialOpen) return;
 
       if (e.key.toLowerCase() === 'v') {
         setActiveTool('select');
@@ -165,6 +167,7 @@ export const App: React.FC = () => {
     undo,
     redo,
     setCommandPaletteOpen,
+    tutorialOpen,
   ]);
 
   const loadingFallback = (label: string) => (
@@ -246,6 +249,7 @@ export const App: React.FC = () => {
       </footer>
 
       <CommandPalette />
+      <TutorialModal />
 
       {/* Toast Notifications */}
       <div
