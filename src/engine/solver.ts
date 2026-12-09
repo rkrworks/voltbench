@@ -168,6 +168,105 @@ interface VoltageSourceSpec {
 interface TransientState {
   capVoltages: Map<string, number>;
   indCurrents: Map<string, number>;
+  timerLatches: Map<string, boolean>;
+}
+
+/**
+ * Shared Ebers-Moll BJT model returning terminal currents and linearized small-signal conductances.
+ * Used identically by both MNA stamping and per-component branch telemetry.
+ */
+function evalBjtEbersMoll(vbe: number, vbc: number, vce: number, betaF: number) {
+  const betaR = 2;
+  const alphaF = betaF / (betaF + 1);
+  const va = 100; // Early voltage (V)
+  const is = 1e-14;
+
+  const dBE = evalDiodeIV(vbe, is, 1.05);
+  const dBC = evalDiodeIV(vbc, is, 1.05);
+  const early = 1 + Math.max(-0.5, vce) / va;
+
+  const iF = dBE.current;
+  const gF = dBE.g;
+  const iR = dBC.current;
+  const gR = dBC.g;
+
+  const iBMag = iF / betaF + iR / betaR;
+  const iCMag = alphaF * iF * early - iR;
+
+  const gBe = gF / betaF + 1e-9;
+  const gBc = gR / betaR + 1e-9;
+  const gm = alphaF * gF * early;
+  const go = vce > -0.5 ? Math.max(1e-9, (alphaF * iF) / va) : 1e-9;
+  const gRevExtra = Math.max(0, gR - gR / betaR);
+
+  return { iBMag, iCMag, gBe, gBc, gm, go, gRevExtra };
+}
+
+/**
+ * Shared Shichman-Hodges N-JFET square-law channel evaluator.
+ */
+function evalJfetChannel(vgs: number, vds: number, idss: number, vp: number) {
+  const lambda = 0.015;
+  const beta = idss / (vp * vp);
+  let id = 0;
+  let gm = 0;
+  let gds = 1e-9;
+  let region = 'Cutoff';
+
+  if (vds >= 0) {
+    if (vgs <= vp) {
+      region = 'Cutoff';
+    } else if (vds < vgs - vp) {
+      id = beta * (2 * (vgs - vp) * vds - vds * vds) * (1 + lambda * vds);
+      gm = 2 * beta * vds * (1 + lambda * vds);
+      gds = Math.max(
+        1e-9,
+        beta * (2 * (vgs - vp) - 2 * vds) * (1 + lambda * vds) +
+          lambda * beta * (2 * (vgs - vp) * vds - vds * vds)
+      );
+      region = 'Ohmic';
+    } else {
+      const base = beta * Math.pow(vgs - vp, 2);
+      id = base * (1 + lambda * vds);
+      gm = 2 * beta * (vgs - vp) * (1 + lambda * vds);
+      gds = Math.max(1e-9, lambda * base);
+      region = 'Pinch-Off (Sat)';
+    }
+  } else {
+    gds = 1e-6;
+    id = gds * vds;
+  }
+  return { id, gm, gds, region };
+}
+
+/**
+ * Shared Level-1 N-MOSFET square-law channel evaluator.
+ */
+function evalMosfetChannel(vgs: number, vds: number, vth = 2.0, kn = 0.015, lambda = 0.02) {
+  let id = 0;
+  let gm = 0;
+  let gds = 1e-9;
+  let region = 'Cutoff';
+
+  if (vgs > vth && vds >= 0) {
+    if (vds < vgs - vth) {
+      id = kn * (2 * (vgs - vth) * vds - vds * vds) * (1 + lambda * vds);
+      gm = 2 * kn * vds * (1 + lambda * vds);
+      gds = Math.max(
+        1e-9,
+        kn * (2 * (vgs - vth) - 2 * vds) * (1 + lambda * vds) +
+          lambda * kn * (2 * (vgs - vth) * vds - vds * vds)
+      );
+      region = 'Triode';
+    } else {
+      const base = kn * Math.pow(vgs - vth, 2);
+      id = base * (1 + lambda * vds);
+      gm = 2 * kn * (vgs - vth) * (1 + lambda * vds);
+      gds = Math.max(1e-9, lambda * base);
+      region = 'Saturation';
+    }
+  }
+  return { id, gm, gds, region };
 }
 
 /**
@@ -610,34 +709,16 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           const isNpn = comp.type === 'bjt_npn';
           const pol = isNpn ? 1 : -1;
           const betaF = comp.props.beta ?? 110;
-          const betaR = 2;
-          const alphaF = betaF / (betaF + 1);
-          const va = 100; // Early voltage
-          const is = 1e-14;
 
           const vbe = pol * (getV(nB) - getV(nE));
           const vbc = pol * (getV(nB) - getV(nC));
           const vce = pol * (getV(nC) - getV(nE));
 
-          const dBE = evalDiodeIV(vbe, is, 1.05);
-          const dBC = evalDiodeIV(vbc, is, 1.05);
-          const early = 1 + Math.max(-0.5, vce) / va;
-
-          const iF = dBE.current;
-          const gF = dBE.g;
-          const iR = dBC.current;
-          const gR = dBC.g;
-
-          const iB = pol * (iF / betaF + iR / betaR);
-          const iC = pol * (alphaF * iF * early - iR);
+          const em = evalBjtEbersMoll(vbe, vbc, vce, betaF);
+          const iB = pol * em.iBMag;
+          const iC = pol * em.iCMag;
           const iE = -(iC + iB);
-
-          // Linearized Jacobian stamps
-          const gBe = gF / betaF + 1e-9;
-          const gBc = gR / betaR + 1e-9;
-          const gm = alphaF * gF * early;
-          const go = vce > -0.5 ? Math.max(1e-9, (alphaF * iF) / va) : 1e-9;
-          const gRevExtra = Math.max(0, gR - gR / betaR);
+          const { gBe, gBc, gm, go, gRevExtra } = em;
 
           stampConductance(A, nB, nE, gBe);
           stampConductance(A, nB, nC, gBc);
@@ -676,10 +757,7 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
             break;
           }
           const idss = comp.props.idss ?? 0.01;
-          const vp = comp.props.vp ?? -4.0; // negative
-          const lambda = 0.015;
-          const beta = idss / (vp * vp);
-
+          const vp = comp.props.vp ?? -4.0;
           const vgs = getV(nG) - getV(nS);
           const vds = getV(nD) - getV(nS);
 
@@ -687,42 +765,13 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           stampConductance(A, nG, nS, dGS.g);
           stampCurrent(z, nG, nS, dGS.current - dGS.g * vgs);
 
-          let id = 0;
-          let gm = 0;
-          let gds = 1e-9;
-
-          if (vds >= 0) {
-            if (vgs <= vp) {
-              id = 0;
-              gm = 0;
-              gds = 1e-9;
-            } else if (vds < vgs - vp) {
-              id = beta * (2 * (vgs - vp) * vds - vds * vds) * (1 + lambda * vds);
-              gm = 2 * beta * vds * (1 + lambda * vds);
-              gds = Math.max(
-                1e-9,
-                beta * (2 * (vgs - vp) - 2 * vds) * (1 + lambda * vds) +
-                  lambda * beta * (2 * (vgs - vp) * vds - vds * vds)
-              );
-            } else {
-              const base = beta * Math.pow(vgs - vp, 2);
-              id = base * (1 + lambda * vds);
-              gm = 2 * beta * (vgs - vp) * (1 + lambda * vds);
-              gds = Math.max(1e-9, lambda * base);
-            }
-          } else {
-            gds = 1e-6;
-            id = gds * vds;
-          }
-
+          const { id, gm, gds } = evalJfetChannel(vgs, vds, idss, vp);
           stampConductance(A, nD, nS, gds);
           if (nD > 0 && nG > 0) A[nD - 1][nG - 1] += gm;
           if (nD > 0 && nS > 0) A[nD - 1][nS - 1] -= gm;
           if (nS > 0 && nG > 0) A[nS - 1][nG - 1] -= gm;
           if (nS > 0 && nS > 0) A[nS - 1][nS - 1] += gm;
-
-          const ieq = id - gm * vgs - gds * vds;
-          stampCurrent(z, nD, nS, ieq);
+          stampCurrent(z, nD, nS, id - gm * vgs - gds * vds);
           break;
         }
         case 'mosfet_n': {
@@ -737,28 +786,10 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
             stampConductance(A, nD, nS, 1 / 0.2);
             break;
           }
-          const vth = 2.0;
-          const kn = 0.015;
-          const lambda = 0.02;
           const vgs = getV(nG) - getV(nS);
           const vds = getV(nD) - getV(nS);
+          const { id, gm, gds } = evalMosfetChannel(vgs, vds);
 
-          let id = 0;
-          let gm = 0;
-          let gds = 1e-9;
-
-          if (vgs > vth && vds >= 0) {
-            if (vds < vgs - vth) {
-              id = kn * (2 * (vgs - vth) * vds - vds * vds);
-              gm = 2 * kn * vds;
-              gds = Math.max(1e-9, kn * (2 * (vgs - vth) - 2 * vds));
-            } else {
-              const base = kn * Math.pow(vgs - vth, 2);
-              id = base * (1 + lambda * vds);
-              gm = 2 * kn * (vgs - vth) * (1 + lambda * vds);
-              gds = Math.max(1e-9, lambda * base);
-            }
-          }
           stampConductance(A, nD, nS, gds);
           if (nD > 0 && nG > 0) A[nD - 1][nG - 1] += gm;
           if (nD > 0 && nS > 0) A[nD - 1][nS - 1] -= gm;
@@ -841,15 +872,67 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           break;
         }
         case 'ic_555': {
-          const nVcc = n('p8');
           const nGnd = n('p1');
+          const nTrig = n('p2');
           const nOut = n('p3');
+          const nReset = n('p4');
+          const nCtrl = n('p5');
+          const nThres = n('p6');
+          const nDisch = n('p7');
+          const nVcc = n('p8');
+
+          if (comp.props.faultMode === 'open') {
+            stampConductance(A, nOut, nGnd, 1e-8);
+            stampConductance(A, nDisch, nGnd, 1e-9);
+            break;
+          }
+
+          // Internal 3 x 5 kOhm precision reference divider (VCC -> CTRL -> 1/3 VCC -> GND)
+          stampConductance(A, nVcc, nCtrl, 1 / 5000);
+          stampConductance(A, nCtrl, nGnd, 1 / 10000);
+
           const vcc = getV(nVcc) - getV(nGnd);
-          if (vcc > 3) {
-            const vTrig = getV(n('p2')) - getV(nGnd);
-            const vOutTarget = vTrig < vcc / 3 ? vcc - 1.2 : 0.2;
-            stampConductance(A, nOut, nGnd, 1 / 50);
-            stampCurrent(z, nGnd, nOut, vOutTarget / 50);
+          if (vcc > 3.0) {
+            const vCtrl = Math.max(0.5, getV(nCtrl) - getV(nGnd));
+            const vUpper = vCtrl;
+            const vLower = 0.5 * vCtrl;
+            const vTrig = getV(nTrig) - getV(nGnd);
+            const vThres = getV(nThres) - getV(nGnd);
+            const resetConn = nReset === 0 || (nodeExternalConnections.get(nReset) ?? 0) > 0;
+            const resetLow = resetConn && getV(nReset) - getV(nGnd) < 0.7;
+
+            let q: boolean;
+            if (dtSec !== null && transientState) {
+              // Transient mode: latch updates once per converged step to maintain Newton stability
+              if (transientState.timerLatches.has(comp.id)) {
+                q = transientState.timerLatches.get(comp.id)!;
+              } else {
+                q = !resetLow && (vTrig < vLower || vThres < vUpper);
+              }
+            } else {
+              // DC operating point combinational state
+              q = !resetLow && (vTrig < vLower || vThres < vUpper);
+            }
+
+            const vOutTarget = q ? Math.max(0, vcc - 1.2) : 0.15;
+            stampConductance(A, nOut, nGnd, 1 / 25);
+            stampCurrent(z, nGnd, nOut, vOutTarget / 25);
+
+            // Open-collector discharge switch (pin 7) conducts strongly (~12 Ohm) when Q = false
+            stampConductance(A, nDisch, nGnd, q ? 1e-9 : 1 / 12);
+          } else {
+            stampConductance(A, nOut, nGnd, 1e-7);
+            stampConductance(A, nDisch, nGnd, 1e-9);
+          }
+          break;
+        }
+        case 'hc05': {
+          const nVcc = n('vcc');
+          const nGnd = n('gnd');
+          if (comp.props.faultMode !== 'open') {
+            stampConductance(A, nVcc, nGnd, 1 / 250);
+            stampConductance(A, n('txd'), nGnd, 1e-6);
+            stampConductance(A, n('rxd'), nGnd, 1e-6);
           }
           break;
         }
@@ -1316,10 +1399,13 @@ export function runCircuitSimulation(params: {
     holeVoltages[h] = dcStep.nodeVoltages[nodeId] ?? 0;
   }
 
-  // Determine if transient analysis is needed (AC transformer or Function Generator enabled)
-  const hasAcSource =
+  // Determine if transient analysis is needed (AC transformer, Function Generator, or active NE555 timer)
+  const hasPeriodicSource =
     (psu.acTransformerEnabled && components.some((c) => c.type === 'ac_transformer' && c.props.faultMode !== 'open')) ||
     (fg.enabled && components.some((c) => c.type === 'func_gen_tap' && c.props.faultMode !== 'open'));
+  const hasTimer555 =
+    components.some((c) => c.type === 'ic_555' && c.props.faultMode !== 'open');
+  const hasAcSource = hasPeriodicSource || hasTimer555;
 
   const activeFreq =
     fg.enabled && components.some((c) => c.type === 'func_gen_tap')
@@ -1329,10 +1415,12 @@ export function runCircuitSimulation(params: {
   const numDisplaySamples = 160;
   const scopeWindowSec = Math.max(1e-4, 10 * (scope.timePerDivMs / 1000));
   const statsCycles = 2;
-  const statsPeriodSec = statsCycles / Math.max(1, activeFreq);
-  const exactCycleSamples = hasAcSource
+  const statsPeriodSec = hasPeriodicSource ? statsCycles / Math.max(1, activeFreq) : scopeWindowSec;
+  const exactCycleSamples = hasPeriodicSource
     ? Math.max(96, Math.round(statsPeriodSec / Math.max(1e-7, scopeWindowSec / 180)))
-    : 160;
+    : hasTimer555
+      ? 240
+      : 160;
   const dtSec = hasAcSource ? statsPeriodSec / exactCycleSamples : scopeWindowSec / 220;
   const totalCaptureSec = hasAcSource ? Math.max(statsPeriodSec, scopeWindowSec * 1.5) : scopeWindowSec;
   const captureSteps = Math.max(exactCycleSamples, Math.round(totalCaptureSec / dtSec));
@@ -1350,10 +1438,13 @@ export function runCircuitSimulation(params: {
   let ch2StatsArr: number[] = [];
   let dmmAcDiffArr: number[] = [];
 
+  let detectedTimerFreq = 0;
+
   if (hasAcSource) {
     const tState: TransientState = {
       capVoltages: new Map(),
       indCurrents: new Map(),
+      timerLatches: new Map(),
     };
     const warmupSteps = 64;
     let prevSol: number[] | undefined = undefined;
@@ -1361,6 +1452,7 @@ export function runCircuitSimulation(params: {
     const rawCh1: number[] = [];
     const rawCh2: number[] = [];
     const rawDmmDiff: number[] = [];
+    const timerOutTrace: number[] = [];
 
     for (let s = -warmupSteps; s < captureSteps; s++) {
       const t = (s + warmupSteps) * dtSec;
@@ -1393,6 +1485,23 @@ export function runCircuitSimulation(params: {
           const vL = (stepRes.nodeVoltages[nA] ?? 0) - (stepRes.nodeVoltages[nB] ?? 0);
           const prevI = tState.indCurrents.get(comp.id) ?? 0;
           tState.indCurrents.set(comp.id, prevI + (dtSec / Math.max(1e-9, comp.props.inductance ?? 10e-3)) * vL);
+        } else if (comp.type === 'ic_555' && comp.props.faultMode !== 'open') {
+          const vGnd = stepRes.nodeVoltages[conn.getNodeForHole(pins['p1'])] ?? 0;
+          const vcc = (stepRes.nodeVoltages[conn.getNodeForHole(pins['p8'])] ?? 0) - vGnd;
+          const vCtrl = Math.max(0.5, (stepRes.nodeVoltages[conn.getNodeForHole(pins['p5'])] ?? 0) - vGnd);
+          const vUpper = vCtrl;
+          const vLower = 0.5 * vCtrl;
+          const vTrig = (stepRes.nodeVoltages[conn.getNodeForHole(pins['p2'])] ?? 0) - vGnd;
+          const vThres = (stepRes.nodeVoltages[conn.getNodeForHole(pins['p6'])] ?? 0) - vGnd;
+          const nReset = conn.getNodeForHole(pins['p4']);
+          const resetConn = nReset === 0 || (stepRes.nodeExternalConnections.get(nReset) ?? 0) > 0;
+          const resetLow = resetConn && (stepRes.nodeVoltages[nReset] ?? 0) - vGnd < 0.7;
+          const prevQ = tState.timerLatches.get(comp.id) ?? (vTrig < vLower || vThres < vUpper);
+          let nextQ = prevQ;
+          if (vcc <= 3.0 || resetLow) nextQ = false;
+          else if (vTrig < vLower) nextQ = true;
+          else if (vThres >= vUpper) nextQ = false;
+          tState.timerLatches.set(comp.id, nextQ);
         }
       }
 
@@ -1405,6 +1514,25 @@ export function runCircuitSimulation(params: {
             ? (stepRes.nodeVoltages[nDmmRed] ?? 0) - (stepRes.nodeVoltages[nDmmBlk] ?? 0)
             : 0
         );
+        if (hasTimer555 && !hasPeriodicSource) {
+          const tComp = components.find((c) => c.type === 'ic_555' && c.props.faultMode !== 'open')!;
+          const tPins = getComponentPinHoles(tComp, COMPONENT_LIBRARY.ic_555);
+          timerOutTrace.push(stepRes.nodeVoltages[conn.getNodeForHole(tPins['p3'])] ?? 0);
+        }
+      }
+    }
+
+    if (hasTimer555 && !hasPeriodicSource && timerOutTrace.length > 10) {
+      const midV = 0.5 * (Math.max(...timerOutTrace) + Math.min(...timerOutTrace));
+      const rises: number[] = [];
+      for (let i = 1; i < timerOutTrace.length; i++) {
+        if (timerOutTrace[i - 1] < midV && timerOutTrace[i] >= midV) {
+          rises.push(i * dtSec);
+        }
+      }
+      if (rises.length >= 2) {
+        const avgPeriod = (rises[rises.length - 1] - rises[0]) / (rises.length - 1);
+        if (avgPeriod > 1e-7) detectedTimerFreq = 1 / avgPeriod;
       }
     }
 
@@ -1501,7 +1629,13 @@ export function runCircuitSimulation(params: {
     if (yAtZero.length > 0 && lissajousY2 > 1e-6) {
       lissajousY1 = yAtZero.reduce((a, b) => a + b, 0) / yAtZero.length;
       const ratio = Math.max(0, Math.min(1, lissajousY1 / lissajousY2));
-      phaseShiftDeg = (Math.asin(ratio) * 180) / Math.PI;
+      const baseDeg = (Math.asin(ratio) * 180) / Math.PI;
+      // Use cross-correlation sign to distinguish in-phase/quadrature (0..90) from anti-phase (90..180)
+      let corr = 0;
+      for (let i = 0; i < ch1StatsArr.length; i++) {
+        corr += (ch1StatsArr[i] - st1.vdc) * (ch2StatsArr[i] - st2.vdc);
+      }
+      phaseShiftDeg = corr < 0 ? 180 - baseDeg : baseDeg;
     }
   }
 
@@ -1515,8 +1649,13 @@ export function runCircuitSimulation(params: {
     ch1VacRms: st1.vacRms,
     ch2Vdc: st2.vdc,
     ch2VacRms: st2.vacRms,
-    frequencyHz: hasAcSource ? activeFreq : 0,
-    periodMs: hasAcSource ? 1000 / Math.max(1, activeFreq) : 0,
+    frequencyHz: hasPeriodicSource ? activeFreq : detectedTimerFreq,
+    periodMs:
+      hasPeriodicSource && activeFreq > 0
+        ? 1000 / activeFreq
+        : detectedTimerFreq > 0
+          ? 1000 / detectedTimerFreq
+          : 0,
     phaseShiftDeg,
     lissajousY1,
     lissajousY2,
@@ -1663,13 +1802,11 @@ export function runCircuitSimulation(params: {
         ic = 0;
         region = 'Fault (Open E)';
       } else {
-        const dBE = evalDiodeIV(vbe, 1e-14, 1.05);
-        const beta = comp.props.beta ?? 110;
-        const early = 1 + Math.max(-0.5, vce) / 100;
-        ic = (beta / (beta + 1)) * dBE.current * early;
-        ib = dBE.current / (beta + 1);
+        const em = evalBjtEbersMoll(vbe, pol * (vB - vC), vce, comp.props.beta ?? 110);
+        ic = em.iCMag;
+        ib = em.iBMag;
         region = vbe < 0.45 ? 'Cutoff' : vce < 0.35 ? 'Saturation' : 'Active';
-        if (ib > 250e-6) {
+        if (ib > 200e-6) {
           diagnostics.push({
             id: `bjt-ib-${comp.id}`,
             severity: 'warning',
@@ -1700,18 +1837,9 @@ export function runCircuitSimulation(params: {
         id = vds / 0.2;
         region = 'Fault (Short)';
       } else {
-        const idss = comp.props.idss ?? 0.01;
-        const vp = comp.props.vp ?? -4.0;
-        const beta = idss / (vp * vp);
-        if (vgs <= vp) {
-          region = 'Cutoff';
-        } else if (vds < vgs - vp) {
-          id = beta * (2 * (vgs - vp) * vds - vds * vds) * (1 + 0.015 * vds);
-          region = 'Ohmic';
-        } else {
-          id = beta * Math.pow(vgs - vp, 2) * (1 + 0.015 * vds);
-          region = 'Pinch-Off (Sat)';
-        }
+        const resJ = evalJfetChannel(vgs, vds, comp.props.idss ?? 0.01, comp.props.vp ?? -4.0);
+        id = resJ.id;
+        region = resJ.region;
         if (vgs > 0.3) {
           diagnostics.push({
             id: `jfet-vgs-${comp.id}`,
@@ -1737,22 +1865,15 @@ export function runCircuitSimulation(params: {
       const vgs = pinVoltages['g'] - pinVoltages['s'];
       const vds = pinVoltages['d'] - pinVoltages['s'];
       let id = 0;
-      const vth = 2.0;
-      const kn = 0.015;
-      const lambda = 0.02;
       if (fm === 'open') {
         region = 'Fault (Open)';
       } else if (fm === 'short') {
         id = vds / 0.2;
         region = 'Fault (Short)';
-      } else if (vgs <= vth || vds < 0) {
-        region = 'Cutoff';
-      } else if (vds < vgs - vth) {
-        id = kn * (2 * (vgs - vth) * vds - vds * vds);
-        region = 'Triode';
       } else {
-        id = kn * Math.pow(vgs - vth, 2) * (1 + lambda * vds);
-        region = 'Saturation';
+        const resM = evalMosfetChannel(vgs, vds);
+        id = resM.id;
+        region = resM.region;
       }
       current = id;
       power = Math.abs(vds * id);
@@ -1799,6 +1920,10 @@ export function runCircuitSimulation(params: {
           componentId: comp.id,
         });
       }
+    } else if (comp.type === 'hc05') {
+      const dv = pinVoltages['vcc'] - pinVoltages['gnd'];
+      current = fm === 'open' ? 0 : dv / 250;
+      power = Math.abs(dv * current);
     } else if (comp.type === 'dc_supply_tap') {
       current = dcStep.vsCurrents.get(comp.id) ?? 0;
       if ((comp.props.channel ?? 'A') === 'A') psuACurrent += Math.abs(current);

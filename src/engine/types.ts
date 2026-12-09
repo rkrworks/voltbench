@@ -68,6 +68,8 @@ export interface ComponentDefinition {
   defaultProps: ComponentProperties;
   /** Whether DIP package straddles the central IC trench (rows e and f) */
   isDip?: boolean;
+  /** Explicitly mark passive/display-only components if not electrically stamped */
+  displayOnly?: boolean;
 }
 
 export type ComponentFaultMode =

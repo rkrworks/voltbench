@@ -21,7 +21,7 @@ import {
   evaluatePracticalExam,
   PRACTICAL_EXAM_POOL,
 } from './progress';
-import { runCircuitSimulation } from './solver';
+import { runCircuitSimulation, getLdrResistance, getNtcResistance, evaluateWaveform } from './solver';
 import {
   DmmState,
   FunctionGeneratorState,
@@ -772,5 +772,533 @@ describe('Part B Footprint, Occupancy, Drag/Rotate/Drop & Tidy Layout', () => {
     }
     expect(afterState.simulation.converged).toBe(true);
     expect(afterState.simulation.dmm.value!).toBeCloseTo(vBefore, 2);
+  });
+});
+
+describe('Part C Comprehensive Model Audit (C1-C8)', () => {
+  it('C1: Passives match analytic divider ratio, potentiometer, LDR, NTC B=3950, RC & RL frequency response', () => {
+    // Potentiometer 10 kOhm @ 0.25 wiper across 10 V -> 7.5 V or 2.5 V depending on p1/p2
+    const potComps: PlacedComponent[] = [
+      { id: 'v1', type: 'battery', label: 'B1', col: 4, row: 2, rotation: 0, props: { voltage: 10 } },
+      { id: 'pot', type: 'potentiometer', label: 'P1', col: 12, row: 2, rotation: 0, props: { resistance: 10000, wiper: 0.25 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 20, row: 2, rotation: 0, props: {} },
+    ];
+    const potWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c12r3', color: '#ef4444' }, // B1+ -> End A (p1)
+      { id: 'w2', from: 'c14r3', to: 'c20r3', color: '#1e293b' }, // End B (p2) -> GND
+      { id: 'w3', from: 'c6r3', to: 'c20r4', color: '#1e293b' },
+    ];
+    const simPot = runCircuitSimulation({
+      components: potComps,
+      wires: potWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simPot.components['pot'].pinVoltages['wiper']).toBeCloseTo(7.5, 2);
+
+    // LDR and NTC formulas
+    expect(getLdrResistance(0)).toBeCloseTo(100000, 0);
+    expect(getLdrResistance(100)).toBeCloseTo(1000, 0);
+    expect(getNtcResistance(25)).toBeCloseTo(10000, 1);
+    expect(getNtcResistance(50)).toBeCloseTo(3588, -1);
+
+    // RC low-pass: R = 1 kOhm, C = 1 uF -> fc = 1/(2*pi*1000*1e-6) = 159.15 Hz
+    const rcComps: PlacedComponent[] = [
+      { id: 'fg', type: 'func_gen_tap', label: 'FG1', col: 4, row: 2, rotation: 0, props: {} },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 12, row: 2, rotation: 0, props: { resistance: 1000 } },
+      { id: 'c1', type: 'capacitor_ceramic', label: 'C1', col: 20, row: 2, rotation: 0, props: { capacitance: 1e-6 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 28, row: 2, rotation: 0, props: {} },
+    ];
+    const rcWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c12r3', color: '#ef4444' },
+      { id: 'w2', from: 'c16r3', to: 'c20r3', color: '#eab308' },
+      { id: 'w3', from: 'c22r3', to: 'c28r3', color: '#1e293b' },
+      { id: 'w4', from: 'c6r3', to: 'c28r4', color: '#1e293b' },
+    ];
+    const rcAtFc = runCircuitSimulation({
+      components: rcComps,
+      wires: rcWires,
+      psu: { ...basePsu, enabled: false },
+      fg: { enabled: true, waveform: 'sine', frequency: 159.15, amplitudeVpp: 10, dcOffset: 0 },
+      dmm: { mode: 'ACV', redProbe: 'c20r4', blackProbe: 'c28r1', range: 'AUTO' },
+      scope: { ...baseScope, enabled: true, ch1Probe: 'c4r4', ch2Probe: 'c20r4', timePerDivMs: 2 },
+      myrio: baseMyRio,
+    });
+    // Analytic -3 dB magnitude: 2.50 Vrms (Backward Euler ~2.43 Vrms within 3%)
+    expect(rcAtFc.dmm.value!).toBeGreaterThan(2.38);
+    expect(rcAtFc.dmm.value!).toBeLessThan(2.62);
+
+    // RL high-pass voltage across L: R = 100 Ohm, L = 10 mH -> fc = R / (2*pi*L) = 1591.5 Hz
+    const rlComps: PlacedComponent[] = [
+      { id: 'fg', type: 'func_gen_tap', label: 'FG1', col: 4, row: 2, rotation: 0, props: {} },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 12, row: 2, rotation: 0, props: { resistance: 100 } },
+      { id: 'l1', type: 'inductor', label: 'L1', col: 20, row: 2, rotation: 0, props: { inductance: 10e-3 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 28, row: 2, rotation: 0, props: {} },
+    ];
+    const rlWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c12r3', color: '#ef4444' },
+      { id: 'w2', from: 'c16r3', to: 'c20r3', color: '#eab308' },
+      { id: 'w3', from: 'c24r3', to: 'c28r3', color: '#1e293b' },
+      { id: 'w4', from: 'c6r3', to: 'c28r4', color: '#1e293b' },
+    ];
+    const rlAtFc = runCircuitSimulation({
+      components: rlComps,
+      wires: rlWires,
+      psu: { ...basePsu, enabled: false },
+      fg: { enabled: true, waveform: 'sine', frequency: 1591.5, amplitudeVpp: 10, dcOffset: 0 },
+      dmm: { mode: 'ACV', redProbe: 'c20r4', blackProbe: 'c28r1', range: 'AUTO' },
+      scope: { ...baseScope, enabled: true, ch1Probe: 'c4r4', ch2Probe: 'c20r4', timePerDivMs: 0.2 },
+      myrio: baseMyRio,
+    });
+    expect(rlAtFc.dmm.value!).toBeGreaterThan(2.38);
+    expect(rlAtFc.dmm.value!).toBeLessThan(2.62);
+  });
+
+  it('C2: Diodes (Si, Zener power warning, per-colour LED 10 mA & >30 mA warning, Photodiode illumination)', () => {
+    // LED Red at 5V with 320 Ohm -> (5 - 1.8) / 320 = 10 mA
+    const ledComps: PlacedComponent[] = [
+      { id: 'v1', type: 'battery', label: 'B1', col: 4, row: 2, rotation: 0, props: { voltage: 5 } },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 10, row: 2, rotation: 0, props: { resistance: 320 } },
+      { id: 'l1', type: 'led', label: 'LED1', col: 18, row: 2, rotation: 0, props: { ledColor: 'red' } },
+      { id: 'g1', type: 'ground', label: 'G1', col: 24, row: 2, rotation: 0, props: {} },
+    ];
+    const ledWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c10r3', color: '#ef4444' },
+      { id: 'w2', from: 'c14r3', to: 'c18r3', color: '#eab308' },
+      { id: 'w3', from: 'c20r3', to: 'c24r3', color: '#1e293b' },
+      { id: 'w4', from: 'c6r3', to: 'c24r4', color: '#1e293b' },
+    ];
+    const simLedSafe = runCircuitSimulation({
+      components: ledComps,
+      wires: ledWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simLedSafe.components['l1'].current).toBeCloseTo(0.01, 2);
+    expect(simLedSafe.diagnostics.some((d) => d.id.startsWith('overcurrent-'))).toBe(false);
+
+    // Over-current > 30 mA triggers LED warning
+    const simLedHot = runCircuitSimulation({
+      components: ledComps.map((c) => (c.id === 'r1' ? { ...c, props: { resistance: 47 } } : c)),
+      wires: ledWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simLedHot.components['l1'].current).toBeGreaterThan(0.03);
+    expect(simLedHot.diagnostics.some((d) => d.id === 'overcurrent-l1')).toBe(true);
+
+    // Zener > 500 mW power warning
+    const zenerComps: PlacedComponent[] = [
+      { id: 'v1', type: 'battery', label: 'B1', col: 4, row: 2, rotation: 0, props: { voltage: 20 } },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 10, row: 2, rotation: 0, props: { resistance: 100 } },
+      { id: 'z1', type: 'diode_zener', label: 'Z1', col: 22, row: 2, rotation: 180, props: { vz: 5.6 } },
+      { id: 'g1', type: 'ground', label: 'G1', col: 28, row: 2, rotation: 0, props: {} },
+    ];
+    const zenerWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c10r3', color: '#ef4444' },
+      { id: 'w2', from: 'c14r3', to: 'c18r3', color: '#eab308' },
+      { id: 'w3', from: 'c22r3', to: 'c28r3', color: '#1e293b' },
+      { id: 'w4', from: 'c6r3', to: 'c28r4', color: '#1e293b' },
+    ];
+    const simZHot = runCircuitSimulation({
+      components: zenerComps,
+      wires: zenerWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simZHot.components['z1'].power).toBeGreaterThan(0.5);
+    expect(simZHot.diagnostics.some((d) => d.id === 'zener-power-z1')).toBe(true);
+
+    // Photodiode illumination generates reverse photocurrent
+    const pdComps: PlacedComponent[] = [
+      { id: 'pd', type: 'photodiode', label: 'PD1', col: 10, row: 2, rotation: 0, props: { illumination: 100 } },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 16, row: 2, rotation: 0, props: { resistance: 10000 } },
+      { id: 'g1', type: 'ground', label: 'G1', col: 24, row: 2, rotation: 0, props: {} },
+    ];
+    const pdWires: Wire[] = [
+      { id: 'w1', from: 'c12r3', to: 'c16r3', color: '#ef4444' },
+      { id: 'w2', from: 'c10r3', to: 'c24r3', color: '#1e293b' },
+      { id: 'w3', from: 'c20r3', to: 'c24r4', color: '#1e293b' },
+    ];
+    const simPd = runCircuitSimulation({
+      components: pdComps,
+      wires: pdWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(Math.abs(simPd.components['r1'].current)).toBeGreaterThan(1e-5);
+  });
+
+  it('C3: BJT NPN/PNP Cutoff, Active, Saturation & exact 200 uA base current warning', () => {
+    const exp8 = EXPERIMENTS.find((e) => e.id === 'exp-8')!;
+    // Cutoff: VBB = 0 V
+    const simCut = runCircuitSimulation({
+      components: exp8.preset.components,
+      wires: exp8.preset.wires,
+      psu: { ...basePsu, ...exp8.preset.powerSupply, chAVoltage: 0, chBVoltage: 5 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simCut.components['c-q1'].region).toBe('Cutoff');
+
+    // Saturation: large IB with small VCE (e.g. chB = 0.2 V, chA = 5 V -> IB ~ 43 uA, IC limited by VCE)
+    const simSat = runCircuitSimulation({
+      components: exp8.preset.components,
+      wires: exp8.preset.wires,
+      psu: { ...basePsu, ...exp8.preset.powerSupply, chAVoltage: 5, chBVoltage: 0.2 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simSat.components['c-q1'].region).toBe('Saturation');
+
+    // Base current warning right above 200 uA (e.g. VBB = 5 V, RB = 18 kOhm -> IB ~= 239 uA -> warning emitted!)
+    const overIbComps = exp8.preset.components.map((c) =>
+      c.id === 'c-rb' ? { ...c, props: { resistance: 18000 } } : c
+    );
+    const simWarn = runCircuitSimulation({
+      components: overIbComps,
+      wires: exp8.preset.wires,
+      psu: { ...basePsu, ...exp8.preset.powerSupply, chAVoltage: 5, chBVoltage: 5 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(Number(simWarn.components['c-q1'].extra?.ib)).toBeGreaterThan(200e-6);
+    expect(Number(simWarn.components['c-q1'].extra?.ib)).toBeLessThan(250e-6);
+    expect(simWarn.diagnostics.some((d) => d.id === 'bjt-ib-c-q1')).toBe(true);
+
+    // PNP SK100 Active check
+    const pnpComps: PlacedComponent[] = [
+      { id: 'q2', type: 'bjt_pnp', label: 'Q2', col: 18, row: 2, rotation: 0, props: { beta: 100 } },
+      { id: 'vcc', type: 'battery', label: 'VCC', col: 6, row: 2, rotation: 0, props: { voltage: 5 } },
+      { id: 'rc', type: 'resistor', label: 'RC', col: 10, row: 7, rotation: 0, props: { resistance: 1000 } },
+      { id: 'rb', type: 'resistor', label: 'RB', col: 18, row: 7, rotation: 0, props: { resistance: 100000 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 28, row: 2, rotation: 0, props: {} },
+    ];
+    const pnpWires: Wire[] = [
+      { id: 'w1', from: 'c6r3', to: 'c20r3', color: '#ef4444' }, // +5V -> Emitter
+      { id: 'w2', from: 'c8r3', to: 'c28r3', color: '#1e293b' }, // Bat- -> GND
+      { id: 'w3', from: 'c18r3', to: 'c10r6', color: '#eab308' }, // Collector -> RC
+      { id: 'w4', from: 'c14r6', to: 'c28r4', color: '#1e293b' }, // RC -> GND
+      { id: 'w5', from: 'c19r3', to: 'c18r6', color: '#22c55e' }, // Base -> RB
+      { id: 'w6', from: 'c22r6', to: 'c28r1', color: '#1e293b' }, // RB -> GND
+    ];
+    const simPnp = runCircuitSimulation({
+      components: pnpComps,
+      wires: pnpWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simPnp.components['q2'].region).toBe('Active');
+    expect(Math.abs(simPnp.components['rc'].current)).toBeGreaterThan(0.002);
+  });
+
+  it('C4: JFET (BFW10) and MOSFET (2N7000) Cutoff, Ohmic/Triode & Saturation square-law match', () => {
+    const exp9 = EXPERIMENTS.find((e) => e.id === 'exp-9')!;
+    // JFET Cutoff: VGG = 5 V -> VGS = -5 V <= Vp (-4 V)
+    const simJCut = runCircuitSimulation({
+      components: exp9.preset.components,
+      wires: exp9.preset.wires,
+      psu: { ...basePsu, ...exp9.preset.powerSupply, chAVoltage: 5.0, chBVoltage: 10.0 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simJCut.components['c-jfet'].region).toBe('Cutoff');
+    expect(simJCut.components['c-jfet'].current).toBeCloseTo(0, 5);
+
+    // JFET Ohmic: VGS = 0 V, small VDS (chBVoltage = 1.0 V)
+    const simJOhm = runCircuitSimulation({
+      components: exp9.preset.components,
+      wires: exp9.preset.wires,
+      psu: { ...basePsu, ...exp9.preset.powerSupply, chAVoltage: 0.0, chBVoltage: 2.0 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simJOhm.components['c-jfet'].region).toBe('Ohmic');
+
+    // MOSFET 2N7000 Cutoff (VGS=1V), Triode (VGS=5V, VDS=1V), Saturation (VGS=4V, VDS=10V)
+    const mosComps: PlacedComponent[] = [
+      { id: 'vgg', type: 'dc_supply_tap', label: 'VGG', col: 4, row: 2, rotation: 0, props: { channel: 'A' } },
+      { id: 'vdd', type: 'dc_supply_tap', label: 'VDD', col: 10, row: 2, rotation: 0, props: { channel: 'B' } },
+      { id: 'm1', type: 'mosfet_n', label: 'M1', col: 18, row: 2, rotation: 0, props: {} },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 26, row: 2, rotation: 0, props: {} },
+    ];
+    const mosWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c19r3', color: '#22c55e' }, // VGG+ -> Gate (col 19)
+      { id: 'w2', from: 'c10r3', to: 'c18r3', color: '#ef4444' }, // VDD+ -> Drain (col 18)
+      { id: 'w3', from: 'c20r3', to: 'c26r3', color: '#1e293b' }, // Source (col 20) -> GND
+      { id: 'w4', from: 'c6r3', to: 'c26r4', color: '#1e293b' },
+      { id: 'w5', from: 'c12r3', to: 'c26r1', color: '#1e293b' },
+    ];
+    const mCut = runCircuitSimulation({
+      components: mosComps,
+      wires: mosWires,
+      psu: { ...basePsu, enabled: true, chAVoltage: 1.0, chBVoltage: 5.0 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(mCut.components['m1'].region).toBe('Cutoff');
+
+    const mTri = runCircuitSimulation({
+      components: mosComps,
+      wires: mosWires,
+      psu: { ...basePsu, enabled: true, chAVoltage: 5.0, chBVoltage: 1.0 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(mTri.components['m1'].region).toBe('Triode');
+
+    const mSat = runCircuitSimulation({
+      components: mosComps,
+      wires: mosWires,
+      psu: { ...basePsu, enabled: true, chAVoltage: 4.0, chBVoltage: 10.0 },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(mSat.components['m1'].region).toBe('Saturation');
+    // Analytic Id = 0.015 * (4 - 2)^2 * (1 + 0.02 * 10) = 0.06 * 1.2 = 0.072 A
+    expect(mSat.components['m1'].current).toBeCloseTo(0.072, 3);
+  });
+
+  it('C5: IC 741 & LM358 Inverting/Non-Inverting gains and supply rail clamping', () => {
+    const exp10 = EXPERIMENTS.find((e) => e.id === 'exp-10')!;
+    // LM741 rail clamping at +/-13.5 V when Vin = 2 V and Av = -10 (-20 V clamped to -13.5 V)
+    const simClamp = runCircuitSimulation({
+      components: exp10.preset.components,
+      wires: exp10.preset.wires,
+      psu: { ...basePsu, ...exp10.preset.powerSupply, chAVoltage: 2.0 },
+      fg: baseFg,
+      dmm: { ...baseDmm, ...exp10.preset.dmm },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    // Output clamps near -13.5 V +/- realistic Rout (75 Ohm) load drop (~-13.4 V)
+    expect(simClamp.dmm.value!).toBeLessThan(-13.25);
+    expect(simClamp.dmm.value!).toBeGreaterThan(-13.65);
+
+    // LM358 Non-Inverting Gain Av = 1 + Rf/R1 = 1 + 2k/1k = 3 on single +10 V supply (Vin = 2 V -> 6 V; Vin = 4 V -> clamped ~8.5 V)
+    const u358Comps: PlacedComponent[] = [
+      { id: 'vin', type: 'dc_supply_tap', label: 'Vin', col: 4, row: 7, rotation: 0, props: { channel: 'A' } },
+      { id: 'vp', type: 'dc_supply_tap', label: 'V+', col: 10, row: 2, rotation: 0, props: { channel: 'B' } },
+      { id: 'u1', type: 'opamp_358', label: 'U1', col: 18, row: 4, rotation: 0, props: {} },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 26, row: 7, rotation: 0, props: { resistance: 1000 } },
+      { id: 'rf', type: 'resistor', label: 'Rf', col: 34, row: 2, rotation: 0, props: { resistance: 2000 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 42, row: 7, rotation: 0, props: {} },
+    ];
+    // LM358: p1(c18r5)=Out, p2(c19r5)=Inv, p3(c20r5)=NonInv, p4(c21r5)=V-/GND, p8(c18r4)=V+
+    const u358Wires: Wire[] = [
+      { id: 'w1', from: 'c4r8', to: 'c20r6', color: '#eab308' }, // Vin -> Non-Inv (p3)
+      { id: 'w2', from: 'c10r3', to: 'c18r3', color: '#ef4444' }, // V+ (10V) -> p8
+      { id: 'w3', from: 'c21r6', to: 'c42r6', color: '#1e293b' }, // p4 -> GND
+      { id: 'w4', from: 'c6r8', to: 'c42r8', color: '#1e293b' },
+      { id: 'w5', from: 'c12r3', to: 'c42r9', color: '#1e293b' },
+      { id: 'w6', from: 'c19r6', to: 'c26r6', color: '#22c55e' }, // p2(Inv) -> R1(p1)
+      { id: 'w7', from: 'c30r6', to: 'c42r5', color: '#1e293b' }, // R1(p2) -> GND
+      { id: 'w8', from: 'c19r7', to: 'c34r3', color: '#3b82f6' }, // p2(Inv) -> Rf(p1)
+      { id: 'w9', from: 'c38r3', to: 'c18r6', color: '#3b82f6' }, // Rf(p2) -> p1(Out)
+    ];
+    const sim358Lin = runCircuitSimulation({
+      components: u358Comps,
+      wires: u358Wires,
+      psu: { ...basePsu, enabled: true, chAVoltage: 2.0, chBVoltage: 10.0 },
+      fg: baseFg,
+      dmm: { mode: 'DCV', redProbe: 'c18r7', blackProbe: 'c42r5', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(sim358Lin.dmm.value!).toBeCloseTo(6.0, 1);
+
+    const sim358SatHi = runCircuitSimulation({
+      components: u358Comps,
+      wires: u358Wires,
+      psu: { ...basePsu, enabled: true, chAVoltage: 4.5, chBVoltage: 10.0 },
+      fg: baseFg,
+      dmm: { mode: 'DCV', redProbe: 'c18r7', blackProbe: 'c42r5', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    // Clamps near V+ - 1.5 V = 8.5 V minus Rout (75 Ohm) feedback load drop (~8.29 V)
+    expect(sim358SatHi.dmm.value!).toBeGreaterThan(8.15);
+    expect(sim358SatHi.dmm.value!).toBeLessThan(8.6);
+
+    const sim358Lo = runCircuitSimulation({
+      components: u358Comps,
+      wires: u358Wires,
+      psu: { ...basePsu, enabled: true, chAVoltage: 0.0, chBVoltage: 10.0 },
+      fg: baseFg,
+      dmm: { mode: 'DCV', redProbe: 'c18r7', blackProbe: 'c42r5', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(sim358Lo.dmm.value!).toBeLessThan(0.1);
+    expect(sim358Lo.dmm.value!).toBeGreaterThanOrEqual(0);
+  });
+
+  it('C6: NE555 astable oscillator produces RC oscillation matching f = 1.44 / ((RA + 2RB)*C) and monostable timing', () => {
+    // Astable 555: VCC = 5V, RA = 1 kOhm (VCC->DISCH p7), RB = 2.2 kOhm (DISCH p7->THRES p6/TRIG p2), C = 0.1 uF (p2/p6->GND)
+    // Expected f = 1.44 / ((1000 + 4400) * 1e-7) ~= 2667 Hz (T ~= 0.375 ms)
+    const astableComps: PlacedComponent[] = [
+      { id: 'vcc', type: 'battery', label: 'V1', col: 4, row: 2, rotation: 0, props: { voltage: 5 } },
+      { id: 'ra', type: 'resistor', label: 'RA', col: 10, row: 2, rotation: 0, props: { resistance: 1000 } },
+      { id: 'rb', type: 'resistor', label: 'RB', col: 16, row: 2, rotation: 0, props: { resistance: 2200 } },
+      { id: 'u555', type: 'ic_555', label: 'U1', col: 24, row: 4, rotation: 0, props: {} },
+      { id: 'ct', type: 'capacitor_ceramic', label: 'C1', col: 32, row: 7, rotation: 0, props: { capacitance: 1e-7 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 38, row: 7, rotation: 0, props: {} },
+    ];
+    // NE555 pins @ col 24, row 4: p1=c24r5(GND), p2=c25r5(TRIG), p3=c26r5(OUT), p4=c27r5(RESET),
+    // p5=c27r4(CTRL), p6=c26r4(THRES), p7=c25r4(DISCH), p8=c24r4(VCC)
+    const astableWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c24r3', color: '#ef4444' }, // VCC -> p8
+      { id: 'w2', from: 'c6r3', to: 'c38r6', color: '#1e293b' }, // Bat- -> GND
+      { id: 'w3', from: 'c24r6', to: 'c38r7', color: '#1e293b' }, // p1 -> GND
+      { id: 'w4', from: 'c24r2', to: 'c27r6', color: '#ef4444' }, // VCC -> p4(RESET)
+      { id: 'w5', from: 'c24r1', to: 'c10r3', color: '#ef4444' }, // VCC -> RA(p1)
+      { id: 'w6', from: 'c14r3', to: 'c25r3', color: '#eab308' }, // RA(p2) -> p7(DISCH)
+      { id: 'w7', from: 'c25r2', to: 'c16r3', color: '#eab308' }, // p7 -> RB(p1)
+      { id: 'w8', from: 'c20r3', to: 'c26r3', color: '#22c55e' }, // RB(p2) -> p6(THRES)
+      { id: 'w9', from: 'c26r2', to: 'c25r6', color: '#22c55e' }, // p6 -> p2(TRIG)
+      { id: 'w10', from: 'c25r7', to: 'c32r6', color: '#3b82f6' }, // p2/p6 -> C(p1)
+      { id: 'w11', from: 'c34r6', to: 'c38r8', color: '#1e293b' }, // C(p2) -> GND
+    ];
+    const sim555 = runCircuitSimulation({
+      components: astableComps,
+      wires: astableWires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: { ...baseScope, enabled: true, ch1Probe: 'c26r7', ch2Probe: 'c32r7', timePerDivMs: 0.25 },
+      myrio: baseMyRio,
+    });
+    // Output swings between ~0.15 V and ~3.8 V, frequency near 2667 Hz
+    expect(sim555.scope.ch1Vpp).toBeGreaterThan(3.0);
+    expect(sim555.scope.frequencyHz).toBeGreaterThan(2200);
+    expect(sim555.scope.frequencyHz).toBeLessThan(3200);
+    // Capacitor oscillates cleanly between ~1/3 VCC (1.67 V) and ~2/3 VCC (3.33 V)
+    expect(sim555.scope.ch2Vpp).toBeGreaterThan(1.3);
+    expect(sim555.scope.ch2Vpp).toBeLessThan(2.2);
+
+    // Monostable 555 check: 50 Hz trigger pulse (5 -> 0 -> 5 V), R = 10 kOhm, C = 0.1 uF -> tw ~= 1.1 ms
+    const monoComps: PlacedComponent[] = [
+      { id: 'vcc', type: 'battery', label: 'V1', col: 4, row: 2, rotation: 0, props: { voltage: 5 } },
+      { id: 'fg', type: 'func_gen_tap', label: 'TRIG_FG', col: 10, row: 7, rotation: 0, props: {} },
+      { id: 'rt', type: 'resistor', label: 'R1', col: 10, row: 2, rotation: 0, props: { resistance: 10000 } },
+      { id: 'u555', type: 'ic_555', label: 'U1', col: 24, row: 4, rotation: 0, props: {} },
+      { id: 'ct', type: 'capacitor_ceramic', label: 'C1', col: 32, row: 7, rotation: 0, props: { capacitance: 1e-7 } },
+      { id: 'gnd', type: 'ground', label: 'G1', col: 38, row: 7, rotation: 0, props: {} },
+    ];
+    const monoWires: Wire[] = [
+      { id: 'w1', from: 'c4r3', to: 'c24r3', color: '#ef4444' }, // VCC -> p8
+      { id: 'w2', from: 'c6r3', to: 'c38r6', color: '#1e293b' },
+      { id: 'w3', from: 'c24r6', to: 'c38r7', color: '#1e293b' }, // p1 -> GND
+      { id: 'w4', from: 'c24r2', to: 'c27r6', color: '#ef4444' }, // VCC -> p4 RESET
+      { id: 'w5', from: 'c24r1', to: 'c10r3', color: '#ef4444' }, // VCC -> R(p1)
+      { id: 'w6', from: 'c14r3', to: 'c26r3', color: '#eab308' }, // R(p2) -> p6(THRES)
+      { id: 'w7', from: 'c26r2', to: 'c25r3', color: '#eab308' }, // p6 -> p7(DISCH)
+      { id: 'w8', from: 'c26r1', to: 'c32r6', color: '#3b82f6' }, // p6 -> C(p1)
+      { id: 'w9', from: 'c34r6', to: 'c38r8', color: '#1e293b' }, // C(p2) -> GND
+      { id: 'w10', from: 'c10r8', to: 'c25r6', color: '#22c55e' }, // FG -> p2(TRIG)
+      { id: 'w11', from: 'c12r8', to: 'c38r9', color: '#1e293b' }, // FG GND -> GND
+    ];
+    const simMono = runCircuitSimulation({
+      components: monoComps,
+      wires: monoWires,
+      psu: { ...basePsu, enabled: false },
+      fg: { enabled: true, waveform: 'square', frequency: 100, amplitudeVpp: 5, dcOffset: 2.5 },
+      dmm: baseDmm,
+      scope: { ...baseScope, enabled: true, ch1Probe: 'c26r7', ch2Probe: 'c32r7', timePerDivMs: 1 },
+      myrio: baseMyRio,
+    });
+    // Monostable output pulses HIGH during tw ~= 1.1 ms out of 10 ms period (~11% duty -> Vdc ~0.5-1.2V)
+    expect(simMono.scope.ch1Vpp).toBeGreaterThan(3.0);
+    expect(simMono.scope.ch1Vdc).toBeGreaterThan(0.2);
+    expect(simMono.scope.ch1Vdc).toBeLessThan(2.5);
+  });
+
+  it('C7: 9-0-9V 50Hz Transformer anti-phase, Function Generator waveforms & telemetry verified', () => {
+    // 9-0-9 V anti-phase check
+    const exp6 = EXPERIMENTS.find((e) => e.id === 'exp-6')!;
+    const simTx = runCircuitSimulation({
+      components: exp6.preset.components,
+      wires: exp6.preset.wires,
+      psu: { ...basePsu, ...exp6.preset.powerSupply, acTransformerEnabled: true },
+      fg: baseFg,
+      dmm: { mode: 'ACV', redProbe: 'c8r3', blackProbe: 'c12r3', range: 'AUTO' },
+      scope: { ...baseScope, enabled: true, ch1Probe: 'c8r4', ch2Probe: 'c12r4', timePerDivMs: 5 },
+      myrio: baseMyRio,
+    });
+    // Top +9V to Bot -9V = 18 Vrms and 180 deg anti-phase!
+    expect(simTx.dmm.value!).toBeCloseTo(18.0, 0);
+    expect(simTx.scope.phaseShiftDeg).toBeGreaterThan(170);
+
+    // Function Generator waveforms
+    const fgBase: FunctionGeneratorState = { enabled: true, waveform: 'sine', frequency: 1000, amplitudeVpp: 10, dcOffset: 1 };
+    expect(evaluateWaveform(fgBase, 0.00025)).toBeCloseTo(6.0, 4);
+    expect(evaluateWaveform({ ...fgBase, waveform: 'square' }, 0.0001)).toBeCloseTo(6.0, 4);
+    expect(evaluateWaveform({ ...fgBase, waveform: 'square' }, 0.0007)).toBeCloseTo(-4.0, 4);
+    expect(evaluateWaveform({ ...fgBase, waveform: 'triangle' }, 0.00025)).toBeCloseTo(6.0, 4);
+    expect(evaluateWaveform({ ...fgBase, waveform: 'ramp' }, 0.0005)).toBeCloseTo(1.0, 4);
+  });
+
+  it('C8: Every component type in COMPONENT_LIBRARY is accounted for in solver or connectivity', () => {
+    const handledInConnectivity = new Set(['ground', 'switch_spst', 'switch_spdt', 'push_button']);
+    const dummyWires: Wire[] = [];
+    for (const def of Object.values(COMPONENT_LIBRARY)) {
+      if (handledInConnectivity.has(def.type) || def.displayOnly) continue;
+      // Place each component individually with ground & run simulation to ensure solver handles its type cleanly
+      const comp: PlacedComponent = {
+        id: 'test-comp',
+        type: def.type,
+        label: def.shortName,
+        col: 15,
+        row: def.isDip ? 4 : 2,
+        rotation: 0,
+        props: { ...def.defaultProps },
+      };
+      const gnd: PlacedComponent = { id: 'g0', type: 'ground', label: 'GND', col: 5, row: 2, rotation: 0, props: {} };
+      const sim = runCircuitSimulation({
+        components: [comp, gnd],
+        wires: dummyWires,
+        psu: basePsu,
+        fg: baseFg,
+        dmm: baseDmm,
+        scope: baseScope,
+        myrio: baseMyRio,
+      });
+      expect(sim.converged, `Solver failed on component type ${def.type}`).toBe(true);
+      expect(sim.components['test-comp']).toBeDefined();
+    }
   });
 });
