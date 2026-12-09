@@ -12,6 +12,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { COMPONENT_LIBRARY } from '../../data/components';
+import { EXPERIMENTS } from '../../data/experiments';
 import {
   BREADBOARD_COLS,
   buildBreadboardConnectivity,
@@ -34,8 +35,12 @@ import {
   getCapacitor3DigitCode,
   getResistorColorBands,
 } from '../../engine/colorCode';
+import { buildConnectionGuide } from '../../engine/connectionGuide';
+import { buildComponentExplanation, buildWireExplanation } from '../../engine/explanations';
+import { getGroundPinHoles, isGroundTerminalHole } from '../../engine/gnd';
 import { HoleId, PlacedComponent, WireColor } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
+import { HoverTooltip, HoverTooltipTarget } from './HoverTooltip';
 
 // Breadboard SVG geometry constants
 const PITCH = 18;
@@ -100,7 +105,7 @@ function xyToNearestMainHole(x: number, y: number): { col: number; row: number }
 
 interface StaticGridProps {
   isDark: boolean;
-  onHoleEnter: (hole: HoleId) => void;
+  onHoleEnter: (hole: HoleId, clientX: number, clientY: number) => void;
   onHoleLeave: () => void;
   onHoleClick: (hole: HoleId) => void;
 }
@@ -128,17 +133,17 @@ const StaticBreadboardGrid = React.memo<StaticGridProps>(
           data-bg="true"
         />
 
-        {/* Top Power Rail Stripes (+ Red, - Blue) */}
-        <line x1={BOARD_PAD_X} y1={RAIL_TOP_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
-        <line x1={BOARD_PAD_X} y1={RAIL_TOP_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
+        {/* Top Power Rail Stripes (+V Red, GND Black) */}
+        <line x1={BOARD_PAD_X} y1={RAIL_TOP_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.9} />
+        <line x1={BOARD_PAD_X} y1={RAIL_TOP_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_NEG_Y + 7} stroke="#090d16" strokeWidth={2.4} opacity={0.95} />
         <text x={28} y={RAIL_TOP_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
-        <text x={28} y={RAIL_TOP_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
+        <text x={22} y={RAIL_TOP_NEG_Y + 3.5} fontSize={8} fontWeight={700} fill={isDark ? '#e2e8f0' : '#090d16'} fontFamily="JetBrains Mono, monospace">GND</text>
 
-        {/* Bottom Power Rail Stripes */}
-        <line x1={BOARD_PAD_X} y1={RAIL_BOT_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.85} />
-        <line x1={BOARD_PAD_X} y1={RAIL_BOT_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_NEG_Y + 7} stroke="#3b82f6" strokeWidth={2} opacity={0.85} />
+        {/* Bottom Power Rail Stripes (+V Red, GND Black) */}
+        <line x1={BOARD_PAD_X} y1={RAIL_BOT_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.9} />
+        <line x1={BOARD_PAD_X} y1={RAIL_BOT_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_NEG_Y + 7} stroke="#090d16" strokeWidth={2.4} opacity={0.95} />
         <text x={28} y={RAIL_BOT_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
-        <text x={28} y={RAIL_BOT_NEG_Y + 4} fontSize={12} fontWeight={700} fill="#3b82f6">−</text>
+        <text x={22} y={RAIL_BOT_NEG_Y + 3.5} fontSize={8} fontWeight={700} fill={isDark ? '#e2e8f0' : '#090d16'} fontFamily="JetBrains Mono, monospace">GND</text>
 
         {/* Central DIP IC Isolation Trench */}
         <rect
@@ -216,7 +221,7 @@ const StaticBreadboardGrid = React.memo<StaticGridProps>(
                 stroke={boardStroke}
                 strokeWidth={0.7}
                 className="cursor-pointer"
-                onMouseEnter={() => onHoleEnter(hId)}
+                onMouseEnter={(e) => onHoleEnter(hId, e.clientX, e.clientY)}
                 onMouseLeave={onHoleLeave}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -245,7 +250,7 @@ const StaticBreadboardGrid = React.memo<StaticGridProps>(
                 stroke={boardStroke}
                 strokeWidth={0.7}
                 className="cursor-pointer"
-                onMouseEnter={() => onHoleEnter(hId)}
+                onMouseEnter={(e) => onHoleEnter(hId, e.clientX, e.clientY)}
                 onMouseLeave={onHoleLeave}
                 onClick={(e) => {
                   e.stopPropagation();
@@ -274,6 +279,11 @@ export const BreadboardCanvas: React.FC = () => {
     pendingWireStart,
     hoveredHole,
     currentFlowMode,
+    setCurrentFlowMode,
+    workMode,
+    activeExperimentId,
+    activeAltPreset,
+    replicateStepIndex,
     showVoltageOverlay,
     dmm,
     scope,
@@ -325,6 +335,29 @@ export const BreadboardCanvas: React.FC = () => {
     valid: boolean;
   } | null>(null);
   const [cursorSvg, setCursorSvg] = useState<{ x: number; y: number } | null>(null);
+  const [tooltip, setTooltip] = useState<{ target: HoverTooltipTarget; x: number; y: number }>({
+    target: null,
+    x: 0,
+    y: 0,
+  });
+  const touchTimerRef = useRef<number | null>(null);
+
+  const clearTouchTimer = useCallback(() => {
+    if (touchTimerRef.current !== null) {
+      window.clearTimeout(touchTimerRef.current);
+      touchTimerRef.current = null;
+    }
+  }, []);
+
+  const replicateTargetHoles = useMemo<Set<HoleId>>(() => {
+    if (workMode !== 'replicate') return new Set();
+    const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
+    if (!exp) return new Set();
+    const guide = buildConnectionGuide(exp, activeAltPreset);
+    return new Set(guide[replicateStepIndex]?.targetHoles ?? []);
+  }, [workMode, activeExperimentId, activeAltPreset, replicateStepIndex]);
+
+  const gndPinMarkers = useMemo(() => getGroundPinHoles(components, wires), [components, wires]);
 
   const hideFaultDetails = Boolean(activeFaultSession && !activeFaultSession.submitted);
 
@@ -400,8 +433,34 @@ export const BreadboardCanvas: React.FC = () => {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [draggingCompId, cancelComponentDrag]);
 
-  const handleHoleEnter = useCallback((hole: HoleId) => setHoveredHole(hole), [setHoveredHole]);
-  const handleHoleLeave = useCallback(() => setHoveredHole(null), [setHoveredHole]);
+  const handleHoleEnter = useCallback(
+    (hole: HoleId, clientX: number, clientY: number) => {
+      setHoveredHole(hole);
+      const rail = parseRailHoleId(hole);
+      if (rail && (rail.rail === 'top-' || rail.rail === 'bot-')) {
+        setTooltip({
+          target: {
+            kind: 'gnd_hole',
+            hole,
+            label: rail.rail === 'top-' ? 'Top GND Rail' : 'Bottom GND Rail',
+          },
+          x: clientX,
+          y: clientY,
+        });
+      } else if (isGroundTerminalHole(hole, components, wires)) {
+        setTooltip({
+          target: { kind: 'gnd_hole', hole, label: 'GND Strip (0 V)' },
+          x: clientX,
+          y: clientY,
+        });
+      }
+    },
+    [setHoveredHole, components, wires]
+  );
+  const handleHoleLeave = useCallback(() => {
+    setHoveredHole(null);
+    setTooltip((prev) => (prev.target?.kind === 'gnd_hole' ? { ...prev, target: null } : prev));
+  }, [setHoveredHole]);
   const handleHoleClickCb = useCallback((hole: HoleId) => handleHoleClick(hole), [handleHoleClick]);
 
   const handlePointerDownCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
@@ -558,7 +617,34 @@ export const BreadboardCanvas: React.FC = () => {
       <g
         key={comp.id}
         className="cursor-grab active:cursor-grabbing"
+        onMouseEnter={(e) => {
+          if (draggingCompId || hideFaultDetails) return;
+          const data = buildComponentExplanation(comp, components, wires, simulation);
+          if (data) setTooltip({ target: { kind: 'component', data }, x: e.clientX, y: e.clientY });
+        }}
+        onMouseMove={(e) => {
+          if (draggingCompId) return;
+          setTooltip((prev) =>
+            prev.target?.kind === 'component' ? { ...prev, x: e.clientX, y: e.clientY } : prev
+          );
+        }}
+        onMouseLeave={() =>
+          setTooltip((prev) => (prev.target?.kind === 'component' ? { ...prev, target: null } : prev))
+        }
+        onTouchStart={(e) => {
+          if (hideFaultDetails) return;
+          const touch = e.touches[0];
+          if (!touch) return;
+          clearTouchTimer();
+          touchTimerRef.current = window.setTimeout(() => {
+            const data = buildComponentExplanation(comp, components, wires, simulation);
+            if (data) setTooltip({ target: { kind: 'component', data }, x: touch.clientX, y: touch.clientY });
+          }, 380);
+        }}
+        onTouchEnd={clearTouchTimer}
         onPointerDown={(e) => {
+          clearTouchTimer();
+          setTooltip((prev) => ({ ...prev, target: null }));
           if (e.button !== 0 || e.shiftKey) return;
           e.stopPropagation();
           if (activeTool === 'select') {
@@ -1078,6 +1164,34 @@ export const BreadboardCanvas: React.FC = () => {
           )}
 
           <button
+            onClick={() =>
+              setCurrentFlowMode(
+                currentFlowMode === 'off'
+                  ? 'conventional'
+                  : currentFlowMode === 'conventional'
+                    ? 'electron'
+                    : 'off'
+              )
+            }
+            aria-pressed={currentFlowMode !== 'off'}
+            className={`flex items-center gap-1 rounded-sharp border px-2 py-1 text-[11px] font-medium transition-colors ${
+              currentFlowMode !== 'off'
+                ? 'border-bench-amber bg-amber-500/15 text-bench-amber'
+                : 'border-bench-border text-bench-muted hover:text-bench-ink'
+            }`}
+            title="Show current flow animation on wires (Conventional / Electron / Off)"
+          >
+            <Zap className="h-3.5 w-3.5" />
+            <span className="hidden md:inline">
+              {currentFlowMode === 'off'
+                ? 'Show current flow'
+                : currentFlowMode === 'conventional'
+                  ? 'Current flow: Conv'
+                  : 'Current flow: Elec'}
+            </span>
+          </button>
+
+          <button
             onClick={() => setShowVoltageOverlay(!showVoltageOverlay)}
             aria-pressed={showVoltageOverlay}
             className={`flex items-center gap-1 rounded-sharp border px-2 py-1 transition-colors ${
@@ -1274,6 +1388,28 @@ export const BreadboardCanvas: React.FC = () => {
               <g
                 key={w.id}
                 className="cursor-pointer"
+                onMouseEnter={(e) => {
+                  const data = buildWireExplanation(w, components, wires, simulation, conn);
+                  setTooltip({ target: { kind: 'wire', data }, x: e.clientX, y: e.clientY });
+                }}
+                onMouseMove={(e) => {
+                  setTooltip((prev) =>
+                    prev.target?.kind === 'wire' ? { ...prev, x: e.clientX, y: e.clientY } : prev
+                  );
+                }}
+                onMouseLeave={() =>
+                  setTooltip((prev) => (prev.target?.kind === 'wire' ? { ...prev, target: null } : prev))
+                }
+                onTouchStart={(e) => {
+                  const touch = e.touches[0];
+                  if (!touch) return;
+                  clearTouchTimer();
+                  touchTimerRef.current = window.setTimeout(() => {
+                    const data = buildWireExplanation(w, components, wires, simulation, conn);
+                    setTooltip({ target: { kind: 'wire', data }, x: touch.clientX, y: touch.clientY });
+                  }, 380);
+                }}
+                onTouchEnd={clearTouchTimer}
                 onClick={(e) => {
                   e.stopPropagation();
                   selectWire(w.id);
@@ -1412,6 +1548,38 @@ export const BreadboardCanvas: React.FC = () => {
               );
             })}
 
+          {/* Black GND markings on dedicated component GND pins */}
+          {gndPinMarkers.map((m) => {
+            const { x, y } = holeToXY(m.hole);
+            return (
+              <g key={`gnd-mark-${m.compId}-${m.pinId}`} className="pointer-events-none">
+                <rect x={x - 10} y={y + 5} width={20} height={9.5} rx={1.5} fill="#090d16" stroke="#f8fafc" strokeWidth={0.5} />
+                <text
+                  x={x}
+                  y={y + 12}
+                  textAnchor="middle"
+                  fontSize={6.5}
+                  fontWeight={700}
+                  fill="#f8fafc"
+                  fontFamily="JetBrains Mono, monospace"
+                >
+                  GND
+                </text>
+              </g>
+            );
+          })}
+
+          {/* Replicate Mode Target Hole Highlights */}
+          {Array.from(replicateTargetHoles).map((hId) => {
+            const { x, y } = holeToXY(hId);
+            return (
+              <g key={`rep-target-${hId}`} className="pointer-events-none">
+                <circle cx={x} cy={y} r={9} fill="none" stroke="#14b8a6" strokeWidth={2.2} strokeDasharray="3 2" />
+                <circle cx={x} cy={y} r={5} fill="#14b8a6" fillOpacity={0.35} />
+              </g>
+            );
+          })}
+
           {/* Virtual Instrument Probes */}
           {renderProbe(dmm.redProbe, 'DMM+', '#ef4444')}
           {renderProbe(dmm.blackProbe, 'DMM−', '#334155')}
@@ -1451,6 +1619,7 @@ export const BreadboardCanvas: React.FC = () => {
           </span>
         </div>
       </div>
+      <HoverTooltip target={tooltip.target} x={tooltip.x} y={tooltip.y} />
     </div>
   );
 };

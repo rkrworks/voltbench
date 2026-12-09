@@ -641,6 +641,8 @@ export function buildBreadboardConnectivity(
   groundRoots.add('strip:bench:bench:fg-');
   groundRoots.add('strip:bench:bench:acCT');
   groundRoots.add('strip:bench:bench:myrio_gnd');
+  groundRoots.add('strip:rail:top-');
+  groundRoots.add('strip:rail:bot-');
 
   // Union all standard instrument reference grounds together
   const gndList = Array.from(groundRoots);

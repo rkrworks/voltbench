@@ -1,4 +1,5 @@
 import { COMPONENT_LIBRARY } from '../data/components';
+import { getGroundDiagnostics } from './gnd';
 import {
   buildBreadboardConnectivity,
   getComponentPinHoles,
@@ -1957,6 +1958,9 @@ export function runCircuitSimulation(params: {
     }
     wireCurrents[w.id] = maxI;
   }
+
+  // Part 2: Dedicated GND pin & live-supply-to-GND diagnostics
+  diagnostics.push(...getGroundDiagnostics(components, wires, conn));
 
   // Check for missing ground reference when components exist
   if (

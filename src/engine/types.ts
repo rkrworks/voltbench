@@ -1,7 +1,8 @@
 export type ThemeMode = 'light' | 'dark' | 'system';
 export type ViewMode = '2d' | 'schematic' | '3d';
-export type WorkMode = 'guided' | 'independent' | 'challenge';
+export type WorkMode = 'guided' | 'replicate' | 'independent' | 'challenge';
 export type CurrentFlowMode = 'off' | 'conventional' | 'electron';
+export type Quality3D = 'low' | 'standard' | 'high';
 
 export type ComponentCategory =
   | 'passive'
@@ -368,4 +369,75 @@ export interface ChallengeDefinition {
     wires: Wire[],
     sim: SimulationResult
   ) => { passed: boolean; score: number; feedback: string };
+}
+
+// --- Part 2: GND Validation ---
+export interface GndValidationResult {
+  allowed: boolean;
+  enforcedColor: WireColor;
+  errorMessage?: string;
+  colorNotice?: string;
+  isGroundWire: boolean;
+}
+
+// --- Part 3: Exam-Ready Connection Guide & Replicate Mode ---
+export interface ConnectionStep {
+  id: string;
+  index: number;
+  kind: 'place' | 'wire';
+  title: string;
+  instruction: string;
+  reason: string;
+  targetHoles: HoleId[];
+  /** Placement metadata */
+  componentType?: ComponentType;
+  componentLabel?: string;
+  componentValue?: string;
+  col?: number;
+  row?: number;
+  rotation?: 0 | 90 | 180 | 270;
+  /** Wire metadata */
+  fromHole?: HoleId;
+  toHole?: HoleId;
+  fromDesc?: string;
+  toDesc?: string;
+  wireColor?: WireColor;
+  wireColorName?: string;
+}
+
+export interface NetlistDiff {
+  matchedCount: number;
+  totalRequired: number;
+  missingComponents: { label: string; type: ComponentType; value: string; hole: HoleId }[];
+  missingConnections: { from: HoleId; to: HoleId; description: string; colorName: string }[];
+  extraConnections: { wireId: string; from: HoleId; to: HoleId; description: string }[];
+  passed: boolean;
+  summary: string;
+}
+
+// --- Part 4: Dynamic Hover Explanations ---
+export type WireRole = 'Supply' | 'Ground Return' | 'Signal' | 'Feedback';
+
+export interface WireExplanation {
+  wireId: string;
+  connectionText: string;
+  netName: string;
+  voltageFrom: number;
+  voltageTo: number;
+  current: number;
+  role: WireRole;
+  howItWorks: string;
+  commonMistake?: string;
+}
+
+export interface ComponentExplanation {
+  componentId: string;
+  label: string;
+  name: string;
+  partNumber?: string;
+  pins: { id: string; label: string; hole: HoleId; voltage: number; isGnd: boolean }[];
+  current: number;
+  power: number;
+  region?: string;
+  liveSummary: string;
 }

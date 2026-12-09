@@ -5,8 +5,10 @@ import {
   Bug,
   Camera,
   CheckCircle2,
+  ClipboardCheck,
   Command,
   Cpu,
+  FileSpreadsheet,
   GitBranch,
   GitCompare,
   GraduationCap,
@@ -53,10 +55,14 @@ export const TopBar: React.FC = () => {
     setLeftSidebarOpen,
     rightSidebarOpen,
     setRightSidebarOpen,
+    workMode,
+    startReplicateMode,
     activeExperimentId,
     loadCurrentExperimentPreset,
     clearWorkspace,
     runCheckCircuit,
+    runCheckMyWiring,
+    exportExamSheet,
     saveCircuitVersion,
     undo,
     redo,
@@ -194,12 +200,43 @@ export const TopBar: React.FC = () => {
         {workspaceView === 'bench' && (
           <>
             <button
+              onClick={startReplicateMode}
+              aria-pressed={workMode === 'replicate'}
+              className={`hidden items-center gap-1 rounded-sharp border px-2 py-1.5 text-[11px] font-medium lg:flex ${
+                workMode === 'replicate'
+                  ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+                  : 'border-bench-border bg-bench-panel text-bench-ink hover:border-bench-accent'
+              }`}
+              title="Replicate Mode: Guided hole-by-hole replication"
+            >
+              <span>Replicate</span>
+            </button>
+
+            <button
+              onClick={runCheckMyWiring}
+              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent lg:flex"
+              title="Check my wiring against the experiment reference netlist"
+            >
+              <ClipboardCheck className="h-3.5 w-3.5 text-bench-accent" />
+              <span className="hidden xl:inline">Check Wiring</span>
+            </button>
+
+            <button
               onClick={runCheckCircuit}
               className="flex items-center gap-1 rounded-sharp bg-bench-accent px-2.5 py-1.5 font-medium text-white hover:bg-bench-accent-hover"
               title="Analyze connections, polarity, and topology against CBIT experiment"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span className="hidden lg:inline">Check</span>
+            </button>
+
+            <button
+              onClick={exportExamSheet}
+              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] text-bench-ink hover:border-bench-accent xl:flex"
+              title="Export printable CBIT Exam Sheet (HTML / Save as PDF)"
+            >
+              <FileSpreadsheet className="h-3.5 w-3.5 text-bench-accent" />
+              <span className="hidden 2xl:inline">Exam Sheet</span>
             </button>
 
             <button

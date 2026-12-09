@@ -181,11 +181,21 @@ export const App: React.FC = () => {
 
       <TopBar />
 
-      {/* Main Engineering Multi-Panel Workspace */}
-      <div id="main-workspace" className="flex min-h-0 flex-1 overflow-hidden">
+      {/* Main Engineering Multi-Panel Workspace (responsive drawers on mobile/tablet < 1024px) */}
+      <div id="main-workspace" className="relative flex min-h-0 flex-1 overflow-hidden">
         {workspaceView === 'bench' ? (
           <>
-            {leftSidebarOpen && <LeftSidebar />}
+            {leftSidebarOpen && (
+              <>
+                <div
+                  className="fixed inset-0 top-12 z-30 bg-black/40 lg:hidden"
+                  onClick={() => setLeftSidebarOpen(false)}
+                />
+                <div className="fixed inset-y-12 left-0 z-40 flex max-w-[85vw] shadow-2xl lg:static lg:z-auto lg:shadow-none">
+                  <LeftSidebar />
+                </div>
+              </>
+            )}
 
             <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
               <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -200,7 +210,17 @@ export const App: React.FC = () => {
               <BottomPanel />
             </main>
 
-            {rightSidebarOpen && <RightSidebar />}
+            {rightSidebarOpen && (
+              <>
+                <div
+                  className="fixed inset-0 top-12 z-30 bg-black/40 lg:hidden"
+                  onClick={() => setRightSidebarOpen(false)}
+                />
+                <div className="fixed inset-y-12 right-0 z-40 flex max-w-[90vw] shadow-2xl lg:static lg:z-auto lg:shadow-none">
+                  <RightSidebar />
+                </div>
+              </>
+            )}
           </>
         ) : (
           <main className="min-w-0 flex-1 overflow-hidden">

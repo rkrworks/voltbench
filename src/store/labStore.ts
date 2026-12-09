@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { COMPONENT_LIBRARY } from '../data/components';
 import { EXPERIMENTS } from '../data/experiments';
 import { EXPERIMENT_QUIZZES } from '../data/quizzes';
+import { detectDefaultQuality3D } from '../components/three/componentModels3D';
 import {
   buildOccupancyIndex,
   clampComponentAnchor,
@@ -9,6 +10,13 @@ import {
   findComponentOverlap,
   findNearestFreePlacement,
 } from '../engine/breadboard';
+import {
+  buildConnectionGuide,
+  diffCircuitAgainstPreset,
+  evaluateReplicateStep,
+} from '../engine/connectionGuide';
+import { generateExamSheetHtml } from '../engine/examSheet';
+import { validateWireConnection } from '../engine/gnd';
 import {
   ActiveFaultSession,
   buildFaultPreset,
@@ -37,10 +45,12 @@ import {
   FunctionGeneratorState,
   HoleId,
   MyRioState,
+  NetlistDiff,
   ObservationRow,
   OscilloscopeState,
   PlacedComponent,
   PowerSupplyState,
+  Quality3D,
   SimulationResult,
   ThemeMode,
   ViewMode,
@@ -160,6 +170,18 @@ const STORAGE_VERSIONS_KEY = 'voltbench_circuit_versions_v1';
 const STORAGE_PROGRESS_KEY = 'voltbench_progress_v1';
 const STORAGE_CHALLENGES_KEY = 'voltbench_completed_challenges_v1';
 const STORAGE_PANELS_KEY = 'voltbench_panel_sizes_v1';
+const STORAGE_QUALITY3D_KEY = 'voltbench_quality3d_v1';
+
+function loadSavedQuality3D(): Quality3D {
+  try {
+    if (typeof localStorage === 'undefined') return detectDefaultQuality3D();
+    const q = localStorage.getItem(STORAGE_QUALITY3D_KEY) as Quality3D | null;
+    if (q === 'low' || q === 'standard' || q === 'high') return q;
+  } catch {
+    // ignore storage errors
+  }
+  return detectDefaultQuality3D();
+}
 
 function safeLoadJson<T>(key: string, fallback: T): T {
   try {
@@ -326,6 +348,14 @@ interface LabState {
   simulation: SimulationResult;
   verification: VerificationReport | null;
 
+  // Part 1 & 3: 3D Quality, Exploded View, Replicate Mode & Check My Wiring
+  quality3D: Quality3D;
+  exploded3D: boolean;
+  replicateStepIndex: number;
+  replicateSkippedSteps: string[];
+  replicateWrongHint: string | null;
+  wiringDiff: NetlistDiff | null;
+
   // Observations & Saved Circuits
   observations: Record<string, ObservationRow[]>;
   savedCircuits: SavedCircuit[];
@@ -442,6 +472,16 @@ interface LabState {
   submitPracticalExam: (studentMetricValue: number) => void;
   exitPracticalExam: () => void;
 
+  // 3D & Replicate Mode Actions
+  setQuality3D: (q: Quality3D) => void;
+  setExploded3D: (v: boolean) => void;
+  startReplicateMode: () => void;
+  setReplicateStepIndex: (idx: number) => void;
+  skipReplicateStep: (stepId: string) => void;
+  runCheckMyWiring: () => void;
+  exportExamSheet: () => void;
+  clearWiringDiff: () => void;
+
   pushToast: (type: ToastItem['type'], message: string) => void;
   dismissToast: (id: string) => void;
 }
@@ -457,6 +497,36 @@ export const useLabStore = create<LabState>((set, get) => {
     myrio: MyRioState
   ): SimulationResult => {
     return runCircuitSimulation({ components, wires, psu, fg, dmm, scope, myrio });
+  };
+
+  const checkReplicateProgress = (components: PlacedComponent[], wires: Wire[]) => {
+    const s = get();
+    if (s.workMode !== 'replicate') return;
+    const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+    if (!exp) return;
+    const guide = buildConnectionGuide(exp, s.activeAltPreset);
+    const step = guide[s.replicateStepIndex];
+    if (!step) return;
+    const evalRes = evaluateReplicateStep(step, components, wires);
+    if (evalRes.done) {
+      let nextIdx = s.replicateStepIndex + 1;
+      while (nextIdx < guide.length) {
+        const st = guide[nextIdx];
+        if (!s.replicateSkippedSteps.includes(st.id) && !evaluateReplicateStep(st, components, wires).done) {
+          break;
+        }
+        nextIdx++;
+      }
+      set({ replicateStepIndex: Math.min(nextIdx, guide.length), replicateWrongHint: null });
+      if (nextIdx >= guide.length) {
+        s.pushToast('success', 'All Replicate Mode steps completed! Click "Check my wiring" to verify.');
+      } else {
+        s.pushToast('success', `Step ${step.index} complete.`);
+      }
+    } else if (evalRes.wrongHint) {
+      set({ replicateWrongHint: evalRes.wrongHint });
+      s.pushToast('warning', evalRes.wrongHint);
+    }
   };
 
   const pushHistory = (overrideSnap?: CircuitSnapshot): CircuitSnapshot[] => {
@@ -510,8 +580,8 @@ export const useLabStore = create<LabState>((set, get) => {
     viewMode: '2d',
     workMode: 'guided',
     currentFlowMode: 'conventional',
-    leftSidebarOpen: true,
-    rightSidebarOpen: true,
+    leftSidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
+    rightSidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
     bottomPanelOpen: true,
     panelSizes: safeLoadJson(STORAGE_PANELS_KEY, {
       leftWidth: 256,
@@ -549,6 +619,12 @@ export const useLabStore = create<LabState>((set, get) => {
     ...initInst,
     simulation: initSim,
     verification: null,
+    quality3D: loadSavedQuality3D(),
+    exploded3D: false,
+    replicateStepIndex: 0,
+    replicateSkippedSteps: [],
+    replicateWrongHint: null,
+    wiringDiff: null,
 
     observations: safeLoadJson<Record<string, ObservationRow[]>>(STORAGE_OBS_KEY, {}),
     savedCircuits: safeLoadJson<SavedCircuit[]>(STORAGE_SAVED_KEY, []),
@@ -645,6 +721,10 @@ export const useLabStore = create<LabState>((set, get) => {
         selectedWireId: null,
         pendingWireStart: null,
         verification: null,
+        replicateStepIndex: 0,
+        replicateSkippedSteps: [],
+        replicateWrongHint: null,
+        wiringDiff: null,
         workspaceView: 'bench',
         ...inst,
         ...circuitPatch,
@@ -781,9 +861,10 @@ export const useLabStore = create<LabState>((set, get) => {
         past,
         future: [],
         selectedComponentId: newComp.id,
-        rightTab: 'inspector',
+        rightTab: s.workMode === 'replicate' ? 'manual' : 'inspector',
         ...circuitPatch,
       });
+      checkReplicateProgress(components, s.wires);
       return newComp;
     },
 
@@ -827,6 +908,7 @@ export const useLabStore = create<LabState>((set, get) => {
       );
       const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({ past, future, ...circuitPatch });
+      checkReplicateProgress(components, s.wires);
       return true;
     },
 
@@ -994,16 +1076,32 @@ export const useLabStore = create<LabState>((set, get) => {
         } else if (s.pendingWireStart === hole) {
           set({ pendingWireStart: null });
         } else {
+          const validation = validateWireConnection(
+            s.pendingWireStart,
+            hole,
+            s.wireColor,
+            s.components,
+            s.wires
+          );
+          if (!validation.allowed) {
+            set({ pendingWireStart: null });
+            s.pushToast('error', validation.errorMessage ?? 'Invalid GND connection.');
+            return;
+          }
+          if (validation.colorNotice) {
+            s.pushToast('info', validation.colorNotice);
+          }
           const past = pushHistory();
           const newWire: Wire = {
             id: uid('w'),
             from: s.pendingWireStart,
             to: hole,
-            color: s.wireColor,
+            color: validation.enforcedColor,
           };
           const wires = [...s.wires, newWire];
           const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
           set({ past, future: [], wires, pendingWireStart: null, simulation });
+          checkReplicateProgress(s.components, wires);
         }
       }
     },
@@ -1100,6 +1198,92 @@ export const useLabStore = create<LabState>((set, get) => {
       const myrio = { ...s.myrio, ...patch };
       const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, s.scope, myrio);
       set({ myrio, simulation });
+    },
+
+    setQuality3D: (quality3D) => {
+      try {
+        localStorage.setItem(STORAGE_QUALITY3D_KEY, quality3D);
+      } catch {
+        // ignore
+      }
+      set({ quality3D });
+    },
+    setExploded3D: (exploded3D) => set({ exploded3D }),
+
+    startReplicateMode: () => {
+      const s = get();
+      if (s.activeExam && !s.activeExam.result) {
+        s.pushToast('warning', 'Replicate Mode is disabled during a Practical Examination.');
+        return;
+      }
+      const past = pushHistory();
+      const circuitPatch = buildCircuitPatch([], [], s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({
+        past,
+        future: [],
+        dragSession: null,
+        workspaceView: 'bench',
+        workMode: 'replicate',
+        selectedComponentId: null,
+        selectedWireId: null,
+        pendingWireStart: null,
+        replicateStepIndex: 0,
+        replicateSkippedSteps: [],
+        replicateWrongHint: null,
+        wiringDiff: null,
+        verification: null,
+        rightTab: 'manual',
+        rightSidebarOpen: true,
+        ...circuitPatch,
+      });
+      s.pushToast('info', 'Replicate Mode started. Follow the highlighted holes step by step.');
+    },
+
+    setReplicateStepIndex: (replicateStepIndex) =>
+      set({ replicateStepIndex, replicateWrongHint: null }),
+
+    skipReplicateStep: (stepId) => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      const guide = exp ? buildConnectionGuide(exp, s.activeAltPreset) : [];
+      const skipped = Array.from(new Set([...s.replicateSkippedSteps, stepId]));
+      const nextIdx = Math.min(guide.length, s.replicateStepIndex + 1);
+      set({
+        replicateSkippedSteps: skipped,
+        replicateStepIndex: nextIdx,
+        replicateWrongHint: null,
+      });
+      s.pushToast('warning', 'Step skipped after confirmation.');
+    },
+
+    runCheckMyWiring: () => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      if (!exp) return;
+      const preset = s.activeAltPreset && exp.altPreset ? exp.altPreset : exp.preset;
+      const diff = diffCircuitAgainstPreset(s.components, s.wires, preset);
+      set({ wiringDiff: diff, rightTab: 'manual', rightSidebarOpen: true });
+      s.pushToast(diff.passed ? 'success' : 'warning', diff.summary);
+    },
+
+    clearWiringDiff: () => set({ wiringDiff: null }),
+
+    exportExamSheet: () => {
+      const s = get();
+      const exp = EXPERIMENTS.find((e) => e.id === s.activeExperimentId);
+      if (!exp) return;
+      const html = generateExamSheetHtml(exp, s.activeAltPreset);
+      const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const win = window.open(url, '_blank');
+      if (!win) {
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `voltbench-exp-${exp.number.replace(/[^a-zA-Z0-9]/g, '')}-exam-sheet.html`;
+        a.click();
+      }
+      setTimeout(() => URL.revokeObjectURL(url), 10000);
+      s.pushToast('success', `Exam Sheet generated for Exp ${exp.number} (Print → Save as PDF).`);
     },
 
     runCheckCircuit: () => {

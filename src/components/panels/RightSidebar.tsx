@@ -1,19 +1,22 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookMarked,
   Bug,
   CheckCircle2,
   ClipboardCheck,
+  FileSpreadsheet,
   Gauge,
   GraduationCap,
   Info,
   RotateCw,
+  SkipForward,
   Sliders,
   Trash2,
 } from 'lucide-react';
 import { COMPONENT_LIBRARY } from '../../data/components';
 import { EXPERIMENTS } from '../../data/experiments';
+import { buildConnectionGuide, evaluateReplicateStep } from '../../engine/connectionGuide';
 import {
   formatCapacitance,
   formatCurrent,
@@ -45,8 +48,21 @@ export const RightSidebar: React.FC = () => {
     challengeResult,
     evaluateActiveChallenge,
     workMode,
+    setWorkMode,
     guidedStepIndex,
     setGuidedStepIndex,
+    wires,
+    activeAltPreset,
+    replicateStepIndex,
+    replicateSkippedSteps,
+    replicateWrongHint,
+    wiringDiff,
+    startReplicateMode,
+    setReplicateStepIndex,
+    skipReplicateStep,
+    runCheckMyWiring,
+    clearWiringDiff,
+    exportExamSheet,
     activeFaultSession,
     setWorkspaceView,
     activeExam,
@@ -57,12 +73,17 @@ export const RightSidebar: React.FC = () => {
   } = useLabStore();
 
   const [examInput, setExamInput] = useState('');
+  const [confirmSkipStepId, setConfirmSkipStepId] = useState<string | null>(null);
   const selectedComp = components.find((c) => c.id === selectedComponentId) ?? null;
   const selectedDef = selectedComp ? COMPONENT_LIBRARY[selectedComp.type] : null;
   const selectedSim = selectedComp ? simulation.components[selectedComp.id] : null;
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
   const activeChallenge = CHALLENGES.find((c) => c.id === activeChallengeId);
   const hideFaultDetails = Boolean(activeFaultSession && !activeFaultSession.submitted);
+  const connectionGuide = useMemo(
+    () => (exp ? buildConnectionGuide(exp, activeAltPreset) : []),
+    [exp, activeAltPreset]
+  );
 
   const startResize = (e: React.PointerEvent) => {
     e.preventDefault();
@@ -667,6 +688,82 @@ export const RightSidebar: React.FC = () => {
               </div>
             )}
 
+            {/* Check My Wiring Netlist Diff Report */}
+            {wiringDiff && (
+              <div
+                className={`rounded-panel border p-2.5 ${
+                  wiringDiff.passed
+                    ? 'border-emerald-500/40 bg-emerald-500/10'
+                    : 'border-amber-500/40 bg-amber-500/10'
+                }`}
+              >
+                <div className="flex items-center justify-between font-semibold text-bench-ink">
+                  <span className="flex items-center gap-1.5">
+                    <ClipboardCheck className="h-4 w-4 text-bench-accent" />
+                    Wiring Check ({wiringDiff.matchedCount}/{wiringDiff.totalRequired})
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[10px]">
+                      {wiringDiff.passed ? 'MATCHED' : 'DIFF FOUND'}
+                    </span>
+                    <button
+                      onClick={clearWiringDiff}
+                      className="text-[10px] text-bench-muted hover:text-bench-ink"
+                      title="Dismiss diff"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+                <p className="mt-1 text-[11px] text-bench-ink">{wiringDiff.summary}</p>
+
+                {wiringDiff.missingComponents.length > 0 && (
+                  <div className="mt-2">
+                    <div className="font-mono text-[10px] font-semibold uppercase text-red-400">
+                      Missing Components ({wiringDiff.missingComponents.length})
+                    </div>
+                    <ul className="mt-1 space-y-1 text-[11px] text-bench-muted">
+                      {wiringDiff.missingComponents.map((mc, i) => (
+                        <li key={i} className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-1">
+                          Place <strong className="text-bench-ink">{mc.label}</strong> ({mc.value})
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {wiringDiff.missingConnections.length > 0 && (
+                  <div className="mt-2">
+                    <div className="font-mono text-[10px] font-semibold uppercase text-amber-400">
+                      Missing Connections ({wiringDiff.missingConnections.length})
+                    </div>
+                    <ul className="mt-1 space-y-1 text-[11px] text-bench-muted">
+                      {wiringDiff.missingConnections.map((mc, i) => (
+                        <li key={i} className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-1">
+                          <span className="font-semibold text-bench-ink">[{mc.colorName}]</span> {mc.description}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {wiringDiff.extraConnections.length > 0 && (
+                  <div className="mt-2">
+                    <div className="font-mono text-[10px] font-semibold uppercase text-red-400">
+                      Extra / Wrong Connections ({wiringDiff.extraConnections.length})
+                    </div>
+                    <ul className="mt-1 space-y-1 text-[11px] text-bench-muted">
+                      {wiringDiff.extraConnections.map((ec) => (
+                        <li key={ec.wireId} className="rounded-sharp border border-red-500/30 bg-bench-surface px-2 py-1">
+                          Remove or reroute: {ec.description}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
+
             {exp && (
               <>
                 <div className="border-b border-bench-border pb-2">
@@ -675,6 +772,156 @@ export const RightSidebar: React.FC = () => {
                   </div>
                   <h3 className="mt-0.5 text-sm font-semibold text-bench-ink">{exp.title}</h3>
                 </div>
+
+                {/* Replicate Mode, Free Build, Check My Wiring & Exam Sheet Action Strip */}
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    onClick={startReplicateMode}
+                    className={`flex-1 rounded-sharp border px-2 py-1.5 text-[11px] font-semibold ${
+                      workMode === 'replicate'
+                        ? 'border-bench-accent bg-bench-accent text-white'
+                        : 'border-bench-accent/50 bg-bench-accent-soft text-bench-accent hover:bg-bench-accent hover:text-white'
+                    }`}
+                  >
+                    Replicate Mode
+                  </button>
+                  <button
+                    onClick={() => setWorkMode('independent')}
+                    className={`rounded-sharp border px-2 py-1.5 text-[11px] font-medium ${
+                      workMode === 'independent'
+                        ? 'border-bench-ink bg-bench-elevated text-bench-ink'
+                        : 'border-bench-border bg-bench-panel text-bench-muted hover:text-bench-ink'
+                    }`}
+                  >
+                    Free Build
+                  </button>
+                  <button
+                    onClick={runCheckMyWiring}
+                    className="rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent"
+                    title="Compare your wiring against the reference netlist"
+                  >
+                    Check my wiring
+                  </button>
+                  <button
+                    onClick={exportExamSheet}
+                    className="flex items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent"
+                    title="Export printable Exam Sheet (HTML / Print to PDF)"
+                  >
+                    <FileSpreadsheet className="h-3.5 w-3.5 text-bench-accent" />
+                    Exam Sheet
+                  </button>
+                </div>
+
+                {/* Replicate Mode Step-by-Step Connection Guide (hidden in Free Build) */}
+                {workMode === 'replicate' && connectionGuide.length > 0 && (() => {
+                  const activeStep = connectionGuide[Math.min(replicateStepIndex, connectionGuide.length - 1)];
+                  const completedCount = connectionGuide.filter(
+                    (st) => replicateSkippedSteps.includes(st.id) || evaluateReplicateStep(st, components, wires).done
+                  ).length;
+
+                  return (
+                    <div className="space-y-2 rounded-panel border border-bench-accent/50 bg-bench-accent-soft p-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-mono text-[10px] font-bold uppercase text-bench-accent">
+                          Replicate Mode • {completedCount}/{connectionGuide.length} Done
+                        </span>
+                        <span className="font-mono text-[10px] text-bench-muted">
+                          Step {Math.min(replicateStepIndex + 1, connectionGuide.length)}
+                        </span>
+                      </div>
+
+                      {replicateWrongHint && (
+                        <div className="rounded-sharp border border-red-500/40 bg-red-500/15 p-2 text-[11px] text-red-400">
+                          <strong>Wrong connection:</strong> {replicateWrongHint}
+                        </div>
+                      )}
+
+                      {activeStep && (
+                        <div className="rounded-sharp border border-bench-border bg-bench-surface p-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-bench-ink">
+                              {activeStep.index}. {activeStep.title}
+                            </span>
+                            {activeStep.wireColor && (
+                              <span
+                                className="h-3 w-3 shrink-0 rounded-full border border-black/30"
+                                style={{ backgroundColor: activeStep.wireColor }}
+                                title={activeStep.wireColorName}
+                              />
+                            )}
+                          </div>
+                          <p className="mt-1 text-[11px] leading-relaxed text-bench-ink">
+                            {activeStep.instruction}
+                          </p>
+                          <p className="mt-1 text-[10px] italic text-bench-muted">
+                            Why: {activeStep.reason}
+                          </p>
+
+                          <div className="mt-2 flex items-center justify-between border-t border-bench-border pt-2">
+                            <button
+                              onClick={() => setReplicateStepIndex(Math.max(0, replicateStepIndex - 1))}
+                              disabled={replicateStepIndex === 0}
+                              className="rounded-sharp border border-bench-border px-2 py-0.5 text-[10px] text-bench-muted disabled:opacity-40"
+                            >
+                              Prev
+                            </button>
+                            {confirmSkipStepId === activeStep.id ? (
+                              <div className="flex items-center gap-1">
+                                <button
+                                  onClick={() => {
+                                    skipReplicateStep(activeStep.id);
+                                    setConfirmSkipStepId(null);
+                                  }}
+                                  className="rounded-sharp bg-bench-amber px-2 py-0.5 text-[10px] font-semibold text-white"
+                                >
+                                  I know what I&apos;m doing
+                                </button>
+                                <button
+                                  onClick={() => setConfirmSkipStepId(null)}
+                                  className="rounded-sharp border border-bench-border px-1.5 py-0.5 text-[10px] text-bench-muted"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                onClick={() => setConfirmSkipStepId(activeStep.id)}
+                                className="flex items-center gap-1 rounded-sharp border border-bench-border px-2 py-0.5 text-[10px] text-bench-muted hover:text-bench-ink"
+                              >
+                                <SkipForward className="h-3 w-3" />
+                                Skip step
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                        {connectionGuide.map((st, idx) => {
+                          const done = evaluateReplicateStep(st, components, wires).done;
+                          const skipped = replicateSkippedSteps.includes(st.id);
+                          const isCurrent = idx === replicateStepIndex;
+                          return (
+                            <button
+                              key={st.id}
+                              onClick={() => setReplicateStepIndex(idx)}
+                              className={`flex w-full items-center gap-1.5 rounded-sharp border px-2 py-1 text-left text-[10.5px] ${
+                                isCurrent
+                                  ? 'border-bench-accent bg-bench-surface font-semibold text-bench-ink'
+                                  : 'border-transparent bg-bench-surface/60 text-bench-muted hover:text-bench-ink'
+                              }`}
+                            >
+                              <span className={done ? 'text-emerald-400' : skipped ? 'text-amber-400' : 'text-bench-muted'}>
+                                {done ? '✓' : skipped ? '↷' : `${st.index}.`}
+                              </span>
+                              <span className="truncate">{st.title}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 {/* Guided Mode Step-by-Step Helper */}
                 {workMode === 'guided' && exp.guidedSteps.length > 0 && (
