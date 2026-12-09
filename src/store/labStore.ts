@@ -2,7 +2,12 @@ import { create } from 'zustand';
 import { COMPONENT_LIBRARY } from '../data/components';
 import { EXPERIMENTS } from '../data/experiments';
 import { EXPERIMENT_QUIZZES } from '../data/quizzes';
-import { clampComponentAnchor } from '../engine/breadboard';
+import {
+  buildOccupancyIndex,
+  clampComponentAnchor,
+  findComponentOverlap,
+  findNearestFreePlacement,
+} from '../engine/breadboard';
 import {
   ActiveFaultSession,
   buildFaultPreset,
@@ -211,6 +216,55 @@ function buildInitialInstruments(preset: ExperimentPreset) {
   };
 }
 
+export function generateUniqueComponentLabel(
+  type: ComponentType,
+  existingComponents: PlacedComponent[]
+): string {
+  const def = COMPONENT_LIBRARY[type];
+  const prefixMap: Partial<Record<ComponentType, string>> = {
+    resistor: 'R',
+    variable_resistor: 'RL',
+    potentiometer: 'POT',
+    capacitor_ceramic: 'C',
+    capacitor_electrolytic: 'C',
+    inductor: 'L',
+    diode_si: 'D',
+    diode_zener: 'Z',
+    led: 'LED',
+    photodiode: 'PD',
+    bjt_npn: 'Q',
+    bjt_pnp: 'Q',
+    jfet_n: 'J',
+    mosfet_n: 'M',
+    opamp_741: 'U',
+    opamp_358: 'U',
+    ic_555: 'U',
+    battery: 'B',
+    dc_supply_tap: 'VS',
+    ac_transformer: 'T',
+    func_gen_tap: 'FG',
+    ground: 'GND',
+    switch_spst: 'S',
+    switch_spdt: 'S',
+    push_button: 'PB',
+    ldr: 'LDR',
+    thermistor_ntc: 'TH',
+    lm35: 'LM',
+    lamp: 'LP',
+    buzzer: 'BZ',
+    myrio: 'RIO',
+    hc05: 'BT',
+  };
+  const prefix = prefixMap[type] ?? (def?.shortName.replace(/[^A-Za-z0-9]/g, '') || 'X');
+  const used = new Set(existingComponents.map((c) => c.label.trim().toLowerCase()));
+  let idx = 1;
+  while (used.has(`${prefix}${idx}`.toLowerCase())) {
+    idx++;
+  }
+  return `${prefix}${idx}`;
+}
+
+const initOccIndex = buildOccupancyIndex(INITIAL_EXP.preset.components, COMPONENT_LIBRARY);
 const initInst = buildInitialInstruments(INITIAL_EXP.preset);
 const initSim = runCircuitSimulation({
   components: INITIAL_EXP.preset.components,
@@ -246,6 +300,8 @@ interface LabState {
   // Circuit State
   components: PlacedComponent[];
   wires: Wire[];
+  occupancyIndex: Record<HoleId, string>;
+  dragSession: { componentId: string; snapshot: CircuitSnapshot } | null;
   selectedComponentId: string | null;
   selectedWireId: string | null;
   activeTool: ActiveTool;
@@ -319,10 +375,17 @@ interface LabState {
   selectComponent: (id: string | null) => void;
   selectWire: (id: string | null) => void;
 
-  addComponent: (type: ComponentType, col: number, row: number, autoOffset?: boolean) => void;
-  beginComponentDrag: () => void;
-  moveComponent: (id: string, col: number, row: number, skipHistory?: boolean) => void;
-  rotateComponent: (id: string) => void;
+  addComponent: (
+    type: ComponentType,
+    col: number,
+    row: number,
+    findFreeIfOccupied?: boolean
+  ) => PlacedComponent | null;
+  beginComponentDrag: (componentId?: string) => void;
+  moveComponent: (id: string, col: number, row: number, skipHistory?: boolean) => boolean;
+  commitComponentDrag: () => void;
+  cancelComponentDrag: () => void;
+  rotateComponent: (id: string) => boolean;
   updateComponentProps: (id: string, patch: Partial<ComponentProperties>) => void;
   removeComponent: (id: string) => void;
 
@@ -394,14 +457,29 @@ export const useLabStore = create<LabState>((set, get) => {
     return runCircuitSimulation({ components, wires, psu, fg, dmm, scope, myrio });
   };
 
-  const pushHistory = (): CircuitSnapshot[] => {
+  const pushHistory = (overrideSnap?: CircuitSnapshot): CircuitSnapshot[] => {
     const s = get();
-    const snap: CircuitSnapshot = {
+    const snap: CircuitSnapshot = overrideSnap ?? {
       components: JSON.parse(JSON.stringify(s.components)),
       wires: JSON.parse(JSON.stringify(s.wires)),
     };
     return [...s.past.slice(-29), snap];
   };
+
+  const buildCircuitPatch = (
+    components: PlacedComponent[],
+    wires: Wire[],
+    psu: PowerSupplyState,
+    fg: FunctionGeneratorState,
+    dmm: DmmState,
+    scope: OscilloscopeState,
+    myrio: MyRioState
+  ) => ({
+    components,
+    wires,
+    occupancyIndex: buildOccupancyIndex(components, COMPONENT_LIBRARY),
+    simulation: recompute(components, wires, psu, fg, dmm, scope, myrio),
+  });
 
   const persistProgress = (nextProgress: StudentProgressState) => {
     set({ progress: nextProgress });
@@ -453,6 +531,8 @@ export const useLabStore = create<LabState>((set, get) => {
 
     components: JSON.parse(JSON.stringify(INITIAL_EXP.preset.components)),
     wires: JSON.parse(JSON.stringify(INITIAL_EXP.preset.wires)),
+    occupancyIndex: initOccIndex,
+    dragSession: null,
     selectedComponentId: null,
     selectedWireId: null,
     activeTool: 'select',
@@ -530,7 +610,7 @@ export const useLabStore = create<LabState>((set, get) => {
       const inst = buildInitialInstruments(preset);
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(preset.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(preset.wires));
-      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      const circuitPatch = buildCircuitPatch(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
 
       const entry = s.progress.experiments[expId];
       if (entry) {
@@ -558,15 +638,14 @@ export const useLabStore = create<LabState>((set, get) => {
         guidedStepIndex: 0,
         past: [],
         future: [],
-        components,
-        wires,
+        dragSession: null,
         selectedComponentId: null,
         selectedWireId: null,
         pendingWireStart: null,
         verification: null,
         workspaceView: 'bench',
         ...inst,
-        simulation,
+        ...circuitPatch,
       });
       get().pushToast('info', `Loaded Exp ${exp.number}: ${useAlt && exp.altPresetName ? exp.altPresetName : exp.shortTitle}`);
     },
@@ -583,18 +662,17 @@ export const useLabStore = create<LabState>((set, get) => {
     clearWorkspace: () => {
       const s = get();
       const past = pushHistory();
-      const simulation = recompute([], [], s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const circuitPatch = buildCircuitPatch([], [], s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({
         past,
         future: [],
-        components: [],
-        wires: [],
+        dragSession: null,
         selectedComponentId: null,
         selectedWireId: null,
         pendingWireStart: null,
         verification: null,
         activeFaultSession: null,
-        simulation,
+        ...circuitPatch,
       });
       s.pushToast('info', 'Breadboard cleared. Drag components from the library to build independently.');
     },
@@ -607,7 +685,7 @@ export const useLabStore = create<LabState>((set, get) => {
       const inst = buildInitialInstruments(ch.starterPreset);
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(ch.starterPreset.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(ch.starterPreset.wires));
-      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      const circuitPatch = buildCircuitPatch(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
       set({
         workspaceView: 'bench',
         workMode: 'challenge',
@@ -616,13 +694,12 @@ export const useLabStore = create<LabState>((set, get) => {
         challengeResult: null,
         past: [],
         future: [],
-        components,
-        wires,
+        dragSession: null,
         selectedComponentId: null,
         selectedWireId: null,
         pendingWireStart: null,
         ...inst,
-        simulation,
+        ...circuitPatch,
       });
       get().pushToast('info', `Challenge started: ${ch.title}`);
     },
@@ -653,100 +730,171 @@ export const useLabStore = create<LabState>((set, get) => {
       })),
     selectWire: (id) => set({ selectedWireId: id, selectedComponentId: null }),
 
-    addComponent: (type, col, row, autoOffset = false) => {
+    addComponent: (type, col, row, findFreeIfOccupied = false) => {
       const s = get();
       const def = COMPONENT_LIBRARY[type];
-      if (!def) return;
-      const past = pushHistory();
-      const count = s.components.filter((c) => c.type === type).length + 1;
-      const prefixMap: Partial<Record<ComponentType, string>> = {
-        resistor: 'R',
-        variable_resistor: 'RL',
-        potentiometer: 'POT',
-        capacitor_ceramic: 'C',
-        capacitor_electrolytic: 'C',
-        inductor: 'L',
-        diode_si: 'D',
-        diode_zener: 'Z',
-        led: 'LED',
-        bjt_npn: 'Q',
-        bjt_pnp: 'Q',
-        jfet_n: 'J',
-        mosfet_n: 'M',
-        opamp_741: 'U',
-        opamp_358: 'U',
-        ic_555: 'U',
-        battery: 'B',
-        ground: 'GND',
-      };
-      const label = `${prefixMap[type] ?? def.shortName}${count}`;
-      let targetCol = col;
-      const targetRow = row;
-      if (autoOffset) {
-        while (
-          s.components.some((c) => c.col === targetCol && (def.isDip ? c.row === 4 : c.row === targetRow)) &&
-          targetCol < 55
-        ) {
-          targetCol += 5;
+      if (!def) return null;
+      const newId = uid('c');
+      const clamped = clampComponentAnchor(col, row, 0, def);
+      let finalPos: { col: number; row: number } | null = clamped;
+      const conflict = findComponentOverlap(
+        { id: newId, type, col: clamped.col, row: clamped.row, rotation: 0 },
+        s.components,
+        COMPONENT_LIBRARY,
+        s.occupancyIndex
+      );
+      if (conflict) {
+        if (!findFreeIfOccupied) {
+          s.pushToast('warning', `Cannot place ${def.shortName}: overlaps existing component.`);
+          return null;
+        }
+        finalPos = findNearestFreePlacement(
+          { id: newId, type, rotation: 0 },
+          clamped.col,
+          clamped.row,
+          s.components,
+          COMPONENT_LIBRARY,
+          s.occupancyIndex
+        );
+        if (!finalPos) {
+          s.pushToast('warning', `No non-overlapping space left on breadboard for ${def.shortName}.`);
+          return null;
         }
       }
-      const clamped = clampComponentAnchor(targetCol, targetRow, 0, def);
+
+      const past = pushHistory();
+      const label = generateUniqueComponentLabel(type, s.components);
       const newComp: PlacedComponent = {
-        id: uid('c'),
+        id: newId,
         type,
         label,
-        col: clamped.col,
-        row: clamped.row,
+        col: finalPos.col,
+        row: finalPos.row,
         rotation: 0,
         props: { ...def.defaultProps },
       };
       const components = [...s.components, newComp];
-      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({
         past,
         future: [],
-        components,
         selectedComponentId: newComp.id,
         rightTab: 'inspector',
-        simulation,
+        ...circuitPatch,
       });
+      return newComp;
     },
 
-    beginComponentDrag: () => {
-      const past = pushHistory();
-      set({ past, future: [] });
+    beginComponentDrag: (componentId) => {
+      const s = get();
+      const targetId = componentId ?? s.selectedComponentId ?? '';
+      if (s.dragSession) return;
+      set({
+        dragSession: {
+          componentId: targetId,
+          snapshot: {
+            components: JSON.parse(JSON.stringify(s.components)),
+            wires: JSON.parse(JSON.stringify(s.wires)),
+          },
+        },
+      });
     },
 
     moveComponent: (id, col, row, skipHistory = false) => {
       const s = get();
       const target = s.components.find((c) => c.id === id);
-      if (!target) return;
+      if (!target) return false;
       const def = COMPONENT_LIBRARY[target.type];
-      if (!def) return;
+      if (!def) return false;
       const clamped = clampComponentAnchor(col, row, target.rotation, def);
-      if (target.col === clamped.col && target.row === clamped.row) return;
-      const past = skipHistory ? s.past : pushHistory();
-      const future = skipHistory ? s.future : [];
+      if (target.col === clamped.col && target.row === clamped.row) return true;
+      const conflict = findComponentOverlap(
+        { id: target.id, type: target.type, col: clamped.col, row: clamped.row, rotation: target.rotation },
+        s.components,
+        COMPONENT_LIBRARY,
+        s.occupancyIndex
+      );
+      if (conflict) {
+        return false;
+      }
+      const inGroupedDrag = skipHistory || s.dragSession !== null;
+      const past = inGroupedDrag ? s.past : pushHistory();
+      const future = inGroupedDrag ? s.future : [];
       const components = s.components.map((c) =>
         c.id === id ? { ...c, col: clamped.col, row: clamped.row } : c
       );
-      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-      set({ past, future, components, simulation });
+      const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      set({ past, future, ...circuitPatch });
+      return true;
+    },
+
+    commitComponentDrag: () => {
+      const s = get();
+      if (!s.dragSession) return;
+      const { snapshot, componentId } = s.dragSession;
+      const before = snapshot.components.find((c) => c.id === componentId);
+      const after = s.components.find((c) => c.id === componentId);
+      const changed =
+        !before || !after
+          ? JSON.stringify(snapshot.components) !== JSON.stringify(s.components)
+          : before.col !== after.col || before.row !== after.row || before.rotation !== after.rotation;
+      if (changed) {
+        set({
+          past: pushHistory(snapshot),
+          future: [],
+          dragSession: null,
+        });
+      } else {
+        set({ dragSession: null });
+      }
+    },
+
+    cancelComponentDrag: () => {
+      const s = get();
+      if (!s.dragSession) return;
+      const { snapshot } = s.dragSession;
+      const circuitPatch = buildCircuitPatch(
+        snapshot.components,
+        snapshot.wires,
+        s.psu,
+        s.fg,
+        s.dmm,
+        s.scope,
+        s.myrio
+      );
+      set({
+        dragSession: null,
+        ...circuitPatch,
+      });
     },
 
     rotateComponent: (id) => {
       const s = get();
       const target = s.components.find((c) => c.id === id);
-      if (!target || COMPONENT_LIBRARY[target.type]?.isDip) return;
+      if (!target || COMPONENT_LIBRARY[target.type]?.isDip) return false;
       const def = COMPONENT_LIBRARY[target.type];
-      const past = pushHistory();
-      const nextRot = ((target.rotation + 90) % 360) as 0 | 90 | 180 | 270;
-      const clamped = clampComponentAnchor(target.col, target.row, nextRot, def);
-      const components = s.components.map((c) =>
-        c.id === id ? { ...c, rotation: nextRot, col: clamped.col, row: clamped.row } : c
-      );
-      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-      set({ past, future: [], components, simulation });
+      if (!def) return false;
+      for (let step = 1; step <= 3; step++) {
+        const nextRot = ((target.rotation + step * 90) % 360) as 0 | 90 | 180 | 270;
+        const clamped = clampComponentAnchor(target.col, target.row, nextRot, def);
+        const conflict = findComponentOverlap(
+          { id: target.id, type: target.type, col: clamped.col, row: clamped.row, rotation: nextRot },
+          s.components,
+          COMPONENT_LIBRARY,
+          s.occupancyIndex
+        );
+        if (!conflict) {
+          const past = pushHistory();
+          const components = s.components.map((c) =>
+            c.id === id ? { ...c, rotation: nextRot, col: clamped.col, row: clamped.row } : c
+          );
+          const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+          set({ past, future: [], ...circuitPatch });
+          return true;
+        }
+      }
+      s.pushToast('warning', `Cannot rotate ${target.label}: every 90° orientation overlaps another component.`);
+      return false;
     },
 
     updateComponentProps: (id, patch) => {
@@ -762,13 +910,13 @@ export const useLabStore = create<LabState>((set, get) => {
       const s = get();
       const past = pushHistory();
       const components = s.components.filter((c) => c.id !== id);
-      const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({
         past,
         future: [],
-        components,
+        dragSession: null,
         selectedComponentId: s.selectedComponentId === id ? null : s.selectedComponentId,
-        simulation,
+        ...circuitPatch,
       });
     },
 
@@ -857,13 +1005,12 @@ export const useLabStore = create<LabState>((set, get) => {
         components: JSON.parse(JSON.stringify(s.components)),
         wires: JSON.parse(JSON.stringify(s.wires)),
       };
-      const simulation = recompute(prev.components, prev.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const circuitPatch = buildCircuitPatch(prev.components, prev.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({
         past: s.past.slice(0, -1),
         future: [currentSnap, ...s.future.slice(0, 29)],
-        components: prev.components,
-        wires: prev.wires,
-        simulation,
+        dragSession: null,
+        ...circuitPatch,
       });
     },
 
@@ -875,13 +1022,12 @@ export const useLabStore = create<LabState>((set, get) => {
         components: JSON.parse(JSON.stringify(s.components)),
         wires: JSON.parse(JSON.stringify(s.wires)),
       };
-      const simulation = recompute(next.components, next.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const circuitPatch = buildCircuitPatch(next.components, next.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({
         past: [...s.past, currentSnap],
         future: s.future.slice(1),
-        components: next.components,
-        wires: next.wires,
-        simulation,
+        dragSession: null,
+        ...circuitPatch,
       });
     },
 
@@ -1402,13 +1548,12 @@ export const useLabStore = create<LabState>((set, get) => {
       const dmm = item.dmm ? { ...DEFAULT_DMM, ...item.dmm } : s.dmm;
       const scope = item.scope ? { ...DEFAULT_SCOPE, ...item.scope } : s.scope;
       const myrio = item.myrio ? { ...DEFAULT_MYRIO, ...item.myrio } : s.myrio;
-      const simulation = recompute(components, wires, psu, fg, dmm, scope, myrio);
+      const circuitPatch = buildCircuitPatch(components, wires, psu, fg, dmm, scope, myrio);
       set({
         past,
         future: [],
+        dragSession: null,
         activeExperimentId: item.experimentId,
-        components,
-        wires,
         psu,
         fg,
         dmm,
@@ -1417,8 +1562,8 @@ export const useLabStore = create<LabState>((set, get) => {
         verification: null,
         selectedComponentId: null,
         selectedWireId: null,
-        simulation,
         workspaceView: 'bench',
+        ...circuitPatch,
       });
       s.pushToast('info', `Loaded saved circuit "${item.name}".`);
     },
@@ -1460,13 +1605,12 @@ export const useLabStore = create<LabState>((set, get) => {
       const dmm = d.dmm ? { ...DEFAULT_DMM, ...d.dmm } : s.dmm;
       const scope = d.scope ? { ...DEFAULT_SCOPE, ...d.scope } : s.scope;
       const myrio = d.myrio ? { ...DEFAULT_MYRIO, ...d.myrio } : s.myrio;
-      const simulation = recompute(d.components, d.wires, psu, fg, dmm, scope, myrio);
+      const circuitPatch = buildCircuitPatch(d.components, d.wires, psu, fg, dmm, scope, myrio);
       set({
         past,
         future: [],
+        dragSession: null,
         activeExperimentId: EXPERIMENTS.some((e) => e.id === d.experimentId) ? d.experimentId : s.activeExperimentId,
-        components: d.components,
-        wires: d.wires,
         psu,
         fg,
         dmm,
@@ -1475,7 +1619,7 @@ export const useLabStore = create<LabState>((set, get) => {
         selectedComponentId: null,
         selectedWireId: null,
         verification: null,
-        simulation,
+        ...circuitPatch,
       });
       s.pushToast('success', `Imported circuit "${d.name}" (${d.components.length} parts, ${d.wires.length} wires).`);
       return true;
@@ -1530,7 +1674,6 @@ export const useLabStore = create<LabState>((set, get) => {
       if (!sess) return;
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(sess.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(sess.wires));
-      const simulation = recompute(components, wires, sess.psu, sess.fg, sess.dmm, sess.scope, s.myrio);
       const nextObs = { ...s.observations, [sess.experimentId]: JSON.parse(JSON.stringify(sess.observations)) };
       const nextNotes = {
         ...s.notebookNotes,
@@ -1543,10 +1686,9 @@ export const useLabStore = create<LabState>((set, get) => {
       };
       safeSaveJson(STORAGE_OBS_KEY, nextObs);
       safeSaveJson(STORAGE_NOTES_KEY, nextNotes);
+      const circuitPatch = buildCircuitPatch(components, wires, sess.psu, sess.fg, sess.dmm, sess.scope, s.myrio);
       set({
         activeExperimentId: sess.experimentId,
-        components,
-        wires,
         psu: { ...sess.psu },
         fg: { ...sess.fg },
         dmm: { ...sess.dmm },
@@ -1554,9 +1696,10 @@ export const useLabStore = create<LabState>((set, get) => {
         observations: nextObs,
         notebookNotes: nextNotes,
         verification: sess.verification,
-        simulation,
+        dragSession: null,
         past: [],
         future: [],
+        ...circuitPatch,
       });
       s.pushToast('info', `Restored notebook session "${sess.title}".`);
     },
@@ -1578,15 +1721,14 @@ export const useLabStore = create<LabState>((set, get) => {
       const inst = buildInitialInstruments(faultedPreset);
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(faultedPreset.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(faultedPreset.wires));
-      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      const circuitPatch = buildCircuitPatch(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
 
       set({
         activeExperimentId: target.experimentId,
         activeChallengeId: null,
-        components,
-        wires,
+        dragSession: null,
         ...inst,
-        simulation,
+        ...circuitPatch,
         verification: null,
         selectedComponentId: null,
         selectedWireId: null,
@@ -1677,12 +1819,11 @@ export const useLabStore = create<LabState>((set, get) => {
       const inst = buildInitialInstruments(basePreset);
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(basePreset.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(basePreset.wires));
-      const simulation = recompute(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
+      const circuitPatch = buildCircuitPatch(components, wires, inst.psu, inst.fg, inst.dmm, inst.scope, inst.myrio);
       set({
-        components,
-        wires,
+        ...circuitPatch,
         ...inst,
-        simulation,
+        dragSession: null,
         workspaceView: 'bench',
       });
       s.pushToast('success', 'Fault repaired! Nominal circuit restored on breadboard.');
@@ -1721,20 +1862,19 @@ export const useLabStore = create<LabState>((set, get) => {
       const past = pushHistory();
       const components: PlacedComponent[] = JSON.parse(JSON.stringify(ver.components));
       const wires: Wire[] = JSON.parse(JSON.stringify(ver.wires));
-      const simulation = recompute(components, wires, ver.psu, ver.fg, ver.dmm, ver.scope, ver.myrio);
+      const circuitPatch = buildCircuitPatch(components, wires, ver.psu, ver.fg, ver.dmm, ver.scope, ver.myrio);
       set({
         past,
         future: [],
+        dragSession: null,
         activeExperimentId: ver.experimentId,
-        components,
-        wires,
         psu: { ...ver.psu },
         fg: { ...ver.fg },
         dmm: { ...ver.dmm },
         scope: { ...ver.scope },
         myrio: { ...ver.myrio },
-        simulation,
         workspaceView: 'bench',
+        ...circuitPatch,
       });
       s.pushToast('info', `Restored circuit version "${ver.name}".`);
     },
@@ -1798,13 +1938,12 @@ export const useLabStore = create<LabState>((set, get) => {
       const spec =
         (specId ? PRACTICAL_EXAM_POOL.find((p) => p.id === specId) : undefined) ??
         PRACTICAL_EXAM_POOL[Math.floor(Math.random() * PRACTICAL_EXAM_POOL.length)];
-      const simulation = recompute([], [], DEFAULT_PSU, DEFAULT_FG, DEFAULT_DMM, DEFAULT_SCOPE, DEFAULT_MYRIO);
+      const circuitPatch = buildCircuitPatch([], [], DEFAULT_PSU, DEFAULT_FG, DEFAULT_DMM, DEFAULT_SCOPE, DEFAULT_MYRIO);
       set({
         activeExperimentId: spec.experimentId,
         workMode: 'independent',
         workspaceView: 'bench',
-        components: [],
-        wires: [],
+        dragSession: null,
         psu: { ...DEFAULT_PSU },
         fg: { ...DEFAULT_FG },
         dmm: { ...DEFAULT_DMM },
@@ -1814,7 +1953,7 @@ export const useLabStore = create<LabState>((set, get) => {
         future: [],
         verification: null,
         activeFaultSession: null,
-        simulation,
+        ...circuitPatch,
         activeExam: {
           spec,
           startedAt: Date.now(),

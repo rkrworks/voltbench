@@ -130,8 +130,172 @@ export function getRotatedPinOffsets(
 }
 
 /**
+ * Rectangular breadboard hole box (columns 1..63, rows 0..9).
+ */
+export interface RectBox {
+  minCol: number;
+  maxCol: number;
+  minRow: number;
+  maxRow: number;
+}
+
+export interface ComponentFootprint {
+  coreBox: RectBox;
+  occupiedBox: RectBox;
+  coreHoles: HoleId[];
+  occupiedHoles: HoleId[];
+  width: number;
+  height: number;
+}
+
+export const DEFAULT_CLEARANCE_MARGIN = 1;
+
+/**
+ * Computes the pin bounding box (`coreBox`) and clearance-padded rectangular footprint
+ * (`occupiedBox` with 1-hole margin) for a placed or candidate component.
+ */
+export function getComponentFootprint(
+  comp: Pick<PlacedComponent, 'col' | 'row' | 'rotation' | 'type'>,
+  def: ComponentDefinition,
+  margin: number = DEFAULT_CLEARANCE_MARGIN
+): ComponentFootprint {
+  const offsets = getRotatedPinOffsets(comp.rotation, def);
+  const clamped = clampComponentAnchor(comp.col, comp.row, comp.rotation, def);
+  const cols = offsets.map((o) => clamped.col + o.dx);
+  const rows = offsets.map((o) => clamped.row + o.dy);
+  const minCol = Math.min(...cols);
+  const maxCol = Math.max(...cols);
+  const minRow = Math.min(...rows);
+  const maxRow = Math.max(...rows);
+
+  const coreBox: RectBox = { minCol, maxCol, minRow, maxRow };
+  const occupiedBox: RectBox = {
+    minCol: Math.max(1, minCol - margin),
+    maxCol: Math.min(BREADBOARD_COLS, maxCol + margin),
+    minRow: Math.max(0, minRow - margin),
+    maxRow: Math.min(9, maxRow + margin),
+  };
+
+  const coreHoles: HoleId[] = [];
+  for (let c = coreBox.minCol; c <= coreBox.maxCol; c++) {
+    for (let r = coreBox.minRow; r <= coreBox.maxRow; r++) {
+      coreHoles.push(makeMainHoleId(c, r));
+    }
+  }
+
+  const occupiedHoles: HoleId[] = [];
+  for (let c = occupiedBox.minCol; c <= occupiedBox.maxCol; c++) {
+    for (let r = occupiedBox.minRow; r <= occupiedBox.maxRow; r++) {
+      occupiedHoles.push(makeMainHoleId(c, r));
+    }
+  }
+
+  return {
+    coreBox,
+    occupiedBox,
+    coreHoles,
+    occupiedHoles,
+    width: maxCol - minCol,
+    height: maxRow - minRow,
+  };
+}
+
+export function boxesOverlap(a: RectBox, b: RectBox): boolean {
+  return a.minCol <= b.maxCol && a.maxCol >= b.minCol && a.minRow <= b.maxRow && a.maxRow >= b.minRow;
+}
+
+/**
+ * Checks whether a candidate component placement fits cleanly on-board and does not overlap
+ * any existing component's clearance footprint.
+ */
+export function findComponentOverlap(
+  candidate: Pick<PlacedComponent, 'id' | 'type' | 'col' | 'row' | 'rotation'>,
+  components: PlacedComponent[],
+  componentDefs: Record<string, ComponentDefinition>,
+  occupancyIndex?: Record<HoleId, string>,
+  margin: number = DEFAULT_CLEARANCE_MARGIN
+): string | null {
+  const def = componentDefs[candidate.type];
+  if (!def) return null;
+  const candFp = getComponentFootprint(candidate, def, margin);
+
+  // Fast O(holes) lookup via maintained occupancyIndex
+  if (occupancyIndex) {
+    for (const h of candFp.coreHoles) {
+      const owner = occupancyIndex[h];
+      if (owner && owner !== candidate.id) {
+        return owner;
+      }
+    }
+  }
+
+  // Exact symmetric check between coreBox and other component's occupiedBox
+  for (const other of components) {
+    if (other.id === candidate.id) continue;
+    const otherDef = componentDefs[other.type];
+    if (!otherDef) continue;
+    const otherFp = getComponentFootprint(other, otherDef, margin);
+    if (boxesOverlap(candFp.coreBox, otherFp.occupiedBox) || boxesOverlap(candFp.occupiedBox, otherFp.coreBox)) {
+      return other.id;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Builds the `holeId -> componentId` occupancy map across all placed components,
+ * covering each component's rectangular footprint + 1-hole clearance margin
+ * (giving core pin boxes priority on boundary holes).
+ */
+export function buildOccupancyIndex(
+  components: PlacedComponent[],
+  componentDefs: Record<string, ComponentDefinition>,
+  margin: number = DEFAULT_CLEARANCE_MARGIN
+): Record<HoleId, string> {
+  const index: Record<HoleId, string> = {};
+  const footprints = components
+    .map((comp) => {
+      const def = componentDefs[comp.type];
+      return def ? { id: comp.id, fp: getComponentFootprint(comp, def, margin) } : null;
+    })
+    .filter((item): item is { id: string; fp: ComponentFootprint } => item !== null);
+
+  for (const { id, fp } of footprints) {
+    for (const h of fp.occupiedHoles) {
+      if (!index[h]) index[h] = id;
+    }
+  }
+  for (const { id, fp } of footprints) {
+    for (const h of fp.coreHoles) {
+      index[h] = id;
+    }
+  }
+  return index;
+}
+
+/**
+ * Checks whether a component anchor (col, row, rotation) keeps all pins strictly inside
+ * the 63x10 main grid without clamping away off-board overflow.
+ */
+export function isWithinBoardBounds(
+  col: number,
+  row: number,
+  rotation: 0 | 90 | 180 | 270,
+  def: ComponentDefinition
+): boolean {
+  if (def.isDip && row !== 4) return false;
+  const offsets = getRotatedPinOffsets(rotation, def);
+  return offsets.every((o) => {
+    const c = col + o.dx;
+    const r = row + o.dy;
+    return c >= 1 && c <= BREADBOARD_COLS && r >= 0 && r <= 9;
+  });
+}
+
+/**
  * Clamps a component anchor (col, row) so every pin remains within the 63x10 breadboard
- * without ever collapsing two distinct pins onto the same hole.
+ * using one canonical bound `1 - minDx .. BREADBOARD_COLS - width_adjust` (`1..COLS - width`).
  */
 export function clampComponentAnchor(
   col: number,
@@ -139,22 +303,62 @@ export function clampComponentAnchor(
   rotation: 0 | 90 | 180 | 270,
   def: ComponentDefinition
 ): { col: number; row: number } {
-  if (def.isDip) {
-    const maxDx = Math.max(0, ...def.pins.map((p) => p.dx));
-    return {
-      col: Math.max(1, Math.min(BREADBOARD_COLS - maxDx, col)),
-      row: 4,
-    };
-  }
   const offsets = getRotatedPinOffsets(rotation, def);
   const minDx = Math.min(0, ...offsets.map((o) => o.dx));
   const maxDx = Math.max(0, ...offsets.map((o) => o.dx));
   const minDy = Math.min(0, ...offsets.map((o) => o.dy));
   const maxDy = Math.max(0, ...offsets.map((o) => o.dy));
+  const clampedCol = Math.max(1 - minDx, Math.min(BREADBOARD_COLS - maxDx, col));
+  if (def.isDip) {
+    return { col: clampedCol, row: 4 };
+  }
   return {
-    col: Math.max(1 - minDx, Math.min(BREADBOARD_COLS - maxDx, col)),
+    col: clampedCol,
     row: Math.max(0 - minDy, Math.min(9 - maxDy, row)),
   };
+}
+
+/**
+ * Finds the nearest valid non-overlapping board coordinate for a component near `(prefCol, prefRow)`.
+ */
+export function findNearestFreePlacement(
+  candidate: Pick<PlacedComponent, 'id' | 'type' | 'rotation'>,
+  prefCol: number,
+  prefRow: number,
+  components: PlacedComponent[],
+  componentDefs: Record<string, ComponentDefinition>,
+  occupancyIndex?: Record<HoleId, string>
+): { col: number; row: number } | null {
+  const def = componentDefs[candidate.type];
+  if (!def) return null;
+  const start = clampComponentAnchor(prefCol, prefRow, candidate.rotation, def);
+  const candidates: { col: number; row: number; dist: number }[] = [];
+
+  const rowMin = def.isDip ? 4 : 0;
+  const rowMax = def.isDip ? 4 : 9;
+
+  for (let c = 1; c <= BREADBOARD_COLS; c++) {
+    for (let r = rowMin; r <= rowMax; r++) {
+      const clamped = clampComponentAnchor(c, r, candidate.rotation, def);
+      if (clamped.col !== c || clamped.row !== r) continue;
+      const d = Math.hypot(c - start.col, (r - start.row) * 2.2);
+      candidates.push({ col: c, row: r, dist: d });
+    }
+  }
+
+  candidates.sort((a, b) => a.dist - b.dist);
+  for (const pt of candidates) {
+    const conflict = findComponentOverlap(
+      { ...candidate, col: pt.col, row: pt.row },
+      components,
+      componentDefs,
+      occupancyIndex
+    );
+    if (!conflict) {
+      return { col: pt.col, row: pt.row };
+    }
+  }
+  return null;
 }
 
 /**
@@ -333,7 +537,9 @@ export function buildBreadboardConnectivity(
   return {
     getNodeForHole,
     holeToNode,
-    nodeCount: nextNode - 1,
+    get nodeCount() {
+      return nextNode - 1;
+    },
     groundStripKeys: groundRoots,
     uf,
     getConnectedHoles,

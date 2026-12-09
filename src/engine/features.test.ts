@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { COMPONENT_LIBRARY } from '../data/components';
 import { EXPERIMENTS } from '../data/experiments';
 import { EXPERIMENT_QUIZZES } from '../data/quizzes';
-import { useLabStore } from '../store/labStore';
+import { generateUniqueComponentLabel, useLabStore } from '../store/labStore';
 import { buildBreadboardConnectivity, clampComponentAnchor, getComponentPinHoles } from './breadboard';
 import { DEFAULT_EXPLORER_PARAMS, ExplorerDeviceId, runExplorerSweep } from './explorer';
 import { buildFaultPreset, FAULT_SCENARIOS, gradeFaultDiagnosis } from './faultLab';
@@ -467,5 +467,213 @@ describe('Feature 5: Progress, Quizzes & Practical Exam Simulator', () => {
     expect(attempt.circuitPassed).toBe(true);
     expect(attempt.readingAccurate).toBe(true);
     expect(attempt.finalScore).toBe(100);
+  });
+});
+
+describe('Part A Bug Fixes (A1-A8)', () => {
+  it('A1: DMM ACV measures true AC RMS across DMM probe nodes independent of CRO', () => {
+    const components: PlacedComponent[] = [
+      { id: 'fg', type: 'func_gen_tap', label: 'FG1', col: 8, row: 2, rotation: 0, props: {} },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 16, row: 2, rotation: 0, props: { resistance: 1000 } },
+      { id: 'r2', type: 'resistor', label: 'R2', col: 24, row: 2, rotation: 0, props: { resistance: 1000 } },
+      { id: 'gnd', type: 'ground', label: 'GND', col: 32, row: 2, rotation: 0, props: {} },
+    ];
+    const wires: Wire[] = [
+      { id: 'w1', from: 'c8r3', to: 'c16r3', color: '#ef4444' },
+      { id: 'w2', from: 'c20r3', to: 'c24r3', color: '#eab308' },
+      { id: 'w3', from: 'c28r3', to: 'c32r3', color: '#1e293b' },
+      { id: 'w4', from: 'c10r3', to: 'c32r4', color: '#1e293b' },
+    ];
+    // CRO has ch1Probe on full 10Vpp input, DMM probes only the midpoint divider (half amplitude)
+    const sim = runCircuitSimulation({
+      components,
+      wires,
+      psu: { ...basePsu, enabled: false },
+      fg: { enabled: true, waveform: 'sine', frequency: 1000, amplitudeVpp: 10, dcOffset: 2.0 },
+      dmm: { mode: 'ACV', redProbe: 'c24r4', blackProbe: 'c32r1', range: 'AUTO' },
+      scope: { ...baseScope, enabled: true, ch1Probe: 'c8r4', ch2Probe: null },
+      myrio: baseMyRio,
+    });
+    // Midpoint Vpp = 5 V -> Vp = 2.5 V -> Vrms = 2.5 / sqrt(2) ~= 1.768 V (not CRO CH1 ~3.536 V!)
+    expect(sim.scope.ch1VacRms).toBeCloseTo(3.536, 1);
+    expect(sim.dmm.value!).toBeCloseTo(1.768, 1);
+  });
+
+  it('A2: DMM DIODE computes junction drops via evalDiodeIV with per-colour LED Vf', () => {
+    const components: PlacedComponent[] = [
+      { id: 'd-red', type: 'led', label: 'LED1', col: 6, row: 2, rotation: 0, props: { ledColor: 'red' } },
+      { id: 'd-blue', type: 'led', label: 'LED2', col: 14, row: 2, rotation: 0, props: { ledColor: 'blue' } },
+      { id: 'q1', type: 'bjt_npn', label: 'Q1', col: 22, row: 2, rotation: 0, props: { beta: 110 } },
+    ];
+    const simRed = runCircuitSimulation({
+      components,
+      wires: [],
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'DIODE', redProbe: 'c6r3', blackProbe: 'c8r3', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    const simBlue = runCircuitSimulation({
+      components,
+      wires: [],
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'DIODE', redProbe: 'c14r3', blackProbe: 'c16r3', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simRed.dmm.value!).toBeGreaterThan(1.4);
+    expect(simRed.dmm.value!).toBeLessThan(1.8);
+    expect(simBlue.dmm.value!).toBeGreaterThan(2.4);
+    expect(simBlue.dmm.value!).toBeLessThan(3.1);
+
+    const simBe = runCircuitSimulation({
+      components,
+      wires: [],
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'DIODE', redProbe: 'c23r3', blackProbe: 'c24r3', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    const simBc = runCircuitSimulation({
+      components,
+      wires: [],
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'DIODE', redProbe: 'c23r3', blackProbe: 'c22r3', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simBe.dmm.value!).toBeGreaterThan(simBc.dmm.value!);
+    expect(simBe.dmm.value!).toBeCloseTo(0.6875, 3);
+  });
+
+  it('A3: LM35 drives 10 mV/°C only when VCC >= 4 V, otherwise clamps to 0 V and warns', () => {
+    const components: PlacedComponent[] = [
+      { id: 'bat', type: 'battery', label: 'B1', col: 6, row: 2, rotation: 0, props: { voltage: 3.5 } },
+      { id: 'lm', type: 'lm35', label: 'LM1', col: 14, row: 2, rotation: 0, props: { temperature: 40 } },
+      { id: 'gnd', type: 'ground', label: 'GND', col: 22, row: 2, rotation: 0, props: {} },
+    ];
+    const wires: Wire[] = [
+      { id: 'w1', from: 'c6r3', to: 'c14r3', color: '#ef4444' }, // B1+ -> LM35 VCC
+      { id: 'w2', from: 'c16r3', to: 'c22r3', color: '#1e293b' }, // LM35 GND -> GND
+      { id: 'w3', from: 'c8r3', to: 'c22r4', color: '#1e293b' }, // B1- -> GND
+    ];
+    const simLow = runCircuitSimulation({
+      components,
+      wires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simLow.components['lm'].pinVoltages['vout']).toBeCloseTo(0, 3);
+    expect(simLow.diagnostics.some((d) => d.id === 'lm35-supply-lm')).toBe(true);
+
+    const okComps = components.map((c) => (c.id === 'bat' ? { ...c, props: { voltage: 5.0 } } : c));
+    const simOk = runCircuitSimulation({
+      components: okComps,
+      wires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: baseDmm,
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simOk.components['lm'].pinVoltages['vout']).toBeCloseTo(0.4, 2);
+    expect(simOk.diagnostics.some((d) => d.id === 'lm35-supply-lm')).toBe(false);
+  });
+
+  it('A4/A5/A6: store clamps uniformly, generates gap-reusing unique labels, and groups drag undo', () => {
+    const store = useLabStore.getState();
+    store.clearWorkspace();
+
+    const r1 = store.addComponent('resistor', 10, 2, false)!;
+    const r2 = store.addComponent('resistor', 20, 2, false)!;
+    expect(r1.label).toBe('R1');
+    expect(r2.label).toBe('R2');
+
+    // A5: delete R1 -> adding next resistor reuses R1 and never duplicates R2
+    store.removeComponent(r1.id);
+    const rReuse = store.addComponent('resistor', 30, 2, false)!;
+    expect(rReuse.label).toBe('R1');
+    expect(generateUniqueComponentLabel('resistor', useLabStore.getState().components)).toBe('R3');
+
+    // A4: overlap rejection without auto-offset
+    const overlapReject = store.addComponent('resistor', 21, 2, false);
+    expect(overlapReject).toBeNull();
+    expect(store.moveComponent(rReuse.id, 20, 2, false)).toBe(false);
+
+    // A4: off-board clamp keeps pins within 1..COLS
+    const edgeR = store.addComponent('resistor', 99, 2, false)!;
+    expect(edgeR.col).toBe(59); // 63 - 4 = 59
+
+    // A6: whole drag sequence produces one undo entry
+    const histBefore = useLabStore.getState().past.length;
+    store.beginComponentDrag(rReuse.id);
+    store.moveComponent(rReuse.id, 34, 2, true);
+    store.moveComponent(rReuse.id, 38, 2, true);
+    store.commitComponentDrag();
+    expect(useLabStore.getState().components.find((c) => c.id === rReuse.id)?.col).toBe(38);
+    expect(useLabStore.getState().past.length).toBe(histBefore + 1);
+    store.undo();
+    expect(useLabStore.getState().components.find((c) => c.id === rReuse.id)?.col).toBe(30);
+  });
+
+  it('A7/A8: DMM DCA supports diode series paths, warns when not in series, and Potentiometer defaults to 0.5 wiper', () => {
+    // A7: DCA in series with Silicon Diode
+    const components: PlacedComponent[] = [
+      { id: 'bat', type: 'battery', label: 'V1', col: 5, row: 2, rotation: 0, props: { voltage: 5 } },
+      { id: 'd1', type: 'diode_si', label: 'D1', col: 14, row: 2, rotation: 0, props: { vf: 0.7 } },
+      { id: 'r1', type: 'resistor', label: 'R1', col: 22, row: 2, rotation: 0, props: { resistance: 1000 } },
+      { id: 'gnd', type: 'ground', label: 'GND', col: 30, row: 2, rotation: 0, props: {} },
+    ];
+    const wires: Wire[] = [
+      { id: 'w1', from: 'c18r3', to: 'c22r3', color: '#eab308' },
+      { id: 'w2', from: 'c26r3', to: 'c30r3', color: '#1e293b' },
+      { id: 'w3', from: 'c7r3', to: 'c30r4', color: '#1e293b' },
+    ];
+    const simDiodeSeries = runCircuitSimulation({
+      components,
+      wires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'DCA', redProbe: 'c5r3', blackProbe: 'c14r3', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simDiodeSeries.dmm.warning).toBeUndefined();
+    expect(simDiodeSeries.dmm.value!).toBeGreaterThan(0.004);
+    expect(simDiodeSeries.dmm.value!).toBeLessThan(0.0046);
+
+    // Floating hole warns "not in series path"
+    const simNotSeries = runCircuitSimulation({
+      components,
+      wires,
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'DCA', redProbe: 'c50r8', blackProbe: 'c55r8', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simNotSeries.dmm.warning?.toLowerCase()).toContain('not in series path');
+
+    // A8: Potentiometer without explicit wiper uses 0.5 in both DMM OHM and MNA divider
+    const potComps: PlacedComponent[] = [
+      { id: 'pot', type: 'potentiometer', label: 'POT1', col: 10, row: 2, rotation: 0, props: { resistance: 10000 } },
+    ];
+    const simPotOhm = runCircuitSimulation({
+      components: potComps,
+      wires: [],
+      psu: { ...basePsu, enabled: false },
+      fg: baseFg,
+      dmm: { mode: 'OHM', redProbe: 'c10r3', blackProbe: 'c11r3', range: 'AUTO' },
+      scope: baseScope,
+      myrio: baseMyRio,
+    });
+    expect(simPotOhm.dmm.value!).toBeCloseTo(5000, -1);
   });
 });

@@ -30,6 +30,42 @@ import {
 
 const VT = 0.02585; // Thermal voltage kT/q at 300K
 const GMIN = 1e-11; // Minimum conductance to prevent singular matrices
+export const DEFAULT_POTENTIOMETER_WIPER = 0.5;
+
+export const LED_VF_MAP: Record<string, number> = {
+  red: 1.8,
+  yellow: 2.0,
+  green: 2.1,
+  blue: 3.0,
+  white: 3.0,
+};
+
+export function getLedDiodeParams(ledColor?: string): { is: number; nFactor: number; nominalVf: number } {
+  const nominalVf = LED_VF_MAP[ledColor ?? 'red'] ?? 1.8;
+  const is = 1e-12;
+  const nFactor = nominalVf / (VT * Math.log(0.01 / is));
+  return { is, nFactor, nominalVf };
+}
+
+/**
+ * Solves forward diode drop V at a given test current I using evalDiodeIV (e.g., 1 mA DMM test).
+ */
+export function solveDiodeDropAtCurrent(
+  targetCurrent: number,
+  is: number,
+  nFactor: number,
+  vz?: number
+): number {
+  let lo = 0;
+  let hi = 5.0;
+  for (let i = 0; i < 36; i++) {
+    const mid = 0.5 * (lo + hi);
+    const { current } = evalDiodeIV(mid, is, nFactor, vz);
+    if (current < targetCurrent) lo = mid;
+    else hi = mid;
+  }
+  return 0.5 * (lo + hi);
+}
 
 /**
  * Computes LDR resistance from illumination percentage (0 = Dark ~100kΩ, 100 = Very Bright ~1kΩ).
@@ -225,6 +261,7 @@ interface SolveStepOutput {
   iterations: number;
   nodeVoltages: number[]; // index 0 = 0V (GND), index k = node k
   vsCurrents: Map<string, number>;
+  nodeExternalConnections: Map<number, number>;
 }
 
 /**
@@ -301,7 +338,13 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
   const M = vSources.length;
   const dim = N + M;
   if (dim === 0) {
-    return { converged: true, iterations: 1, nodeVoltages: [0], vsCurrents: new Map() };
+    return {
+      converged: true,
+      iterations: 1,
+      nodeVoltages: [0],
+      vsCurrents: new Map(),
+      nodeExternalConnections: new Map(),
+    };
   }
 
   // Track which nodes have at least one external (non-open) element or voltage source connected
@@ -392,7 +435,7 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
             break;
           }
           const rTot = Math.max(1, comp.props.resistance ?? 10000);
-          const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? 0.5));
+          const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? DEFAULT_POTENTIOMETER_WIPER));
           stampConductance(A, n('p1'), n('wiper'), 1 / (rTot * w));
           stampConductance(A, n('wiper'), n('p2'), 1 / (rTot * (1 - w)));
           break;
@@ -422,8 +465,11 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           const nGnd = n('gnd');
           const nOut = n('vout');
           const vSupply = getV(nVcc) - getV(nGnd);
-          if (comp.props.faultMode === 'open' || vSupply < 3.0) {
+          if (comp.props.faultMode === 'open') {
             stampConductance(A, nOut, nGnd, 1e-8);
+          } else if (vSupply < 4.0) {
+            // Unpowered / under-voltage (< 4 V): clamp output to 0 V relative to GND
+            stampConductance(A, nOut, nGnd, 1 / 10);
           } else {
             const vTarget = (comp.props.temperature ?? 28) * 0.01;
             const gOut = 1 / 10; // 10 Ohm output impedance
@@ -506,16 +552,9 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           if (comp.type === 'diode_zener') {
             vz = comp.props.vz ?? 4.7;
           } else if (comp.type === 'led') {
-            const vfMap: Record<string, number> = {
-              red: 1.8,
-              yellow: 2.0,
-              green: 2.1,
-              blue: 3.0,
-              white: 3.0,
-            };
-            const vf = vfMap[comp.props.ledColor ?? 'red'] ?? 1.8;
-            nFactor = vf / (VT * Math.log(0.01 / 1e-12));
-            is = 1e-12;
+            const ledP = getLedDiodeParams(comp.props.ledColor);
+            is = ledP.is;
+            nFactor = ledP.nFactor;
           }
           const { current, g } = evalDiodeIV(vd, is, nFactor, vz);
           const ieq = current - g * vd;
@@ -853,7 +892,7 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
     vsCurrents.set(vSources[k].id, -(x[N + k] ?? 0));
   }
 
-  return { converged, iterations: iter, nodeVoltages, vsCurrents };
+  return { converged, iterations: iter, nodeVoltages, vsCurrents, nodeExternalConnections };
 }
 
 /**
@@ -896,7 +935,7 @@ function solveNetworkEquivalentResistance(
     } else if (comp.type === 'potentiometer') {
       if (comp.props.faultMode === 'open') continue;
       const rTot = Math.max(1, comp.props.resistance ?? 10000);
-      const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? 0.5));
+      const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? DEFAULT_POTENTIOMETER_WIPER));
       stampConductance(A, n('p1'), n('wiper'), 1 / (rTot * w));
       stampConductance(A, n('wiper'), n('p2'), 1 / (rTot * (1 - w)));
     } else if (comp.type === 'ldr') {
@@ -951,6 +990,7 @@ function computeDmmReading(
   components: PlacedComponent[],
   conn: NetlistConnectivity,
   nodeVoltages: number[],
+  nodeExternalConnections: Map<number, number>,
   dmmAcRmsVoltage: number,
   dmmAcRmsCurrent: number,
   psu: PowerSupplyState,
@@ -985,6 +1025,7 @@ function computeDmmReading(
   }
 
   if (dmm.mode === 'ACV') {
+    // True AC RMS computed strictly from transient probe-to-probe voltage over full period(s), independent of CRO
     const acVal = Math.abs(dmmAcRmsVoltage) > 1e-4 ? dmmAcRmsVoltage : 0;
     return {
       display: formatVoltage(acVal),
@@ -1001,10 +1042,21 @@ function computeDmmReading(
         value: 0,
         unit: 'mA',
         overRange: false,
-        warning: 'Both probes are on the same node. Break a wire and connect ammeter probes across the gap in series.',
+        warning: 'Both probes are on the same node — not in series path. Break a wire and place probes across the gap.',
       };
     }
-    // Current flowing through the 0.1 Ohm DMM internal shunt
+    const degRed = nRed === 0 ? 1 : nodeExternalConnections.get(nRed) ?? 0;
+    const degBlk = nBlk === 0 ? 1 : nodeExternalConnections.get(nBlk) ?? 0;
+    if (degRed === 0 || degBlk === 0) {
+      return {
+        display: '0.00 mA',
+        value: 0,
+        unit: 'mA',
+        overRange: false,
+        warning: 'Ammeter probe is not in series path. Connect both probes in series across an active branch.',
+      };
+    }
+    // Current flowing through the 0.1 Ohm DMM internal shunt across ANY series element
     const measuredI = dmm.mode === 'ACA' ? dmmAcRmsCurrent : vDiff / 0.1;
     const over = Math.abs(measuredI) > 2.0;
     return {
@@ -1093,7 +1145,16 @@ function computeDmmReading(
         const expectRed = fm === 'reversed' ? 'cathode' : 'anode';
         const expectBlk = fm === 'reversed' ? 'anode' : 'cathode';
         if (redPin === expectRed && blkPin === expectBlk) {
-          const vf = comp.type === 'led' ? 1.82 : 0.674;
+          const ledP = comp.type === 'led' ? getLedDiodeParams(comp.props.ledColor) : null;
+          const is = ledP ? ledP.is : 2e-12;
+          const nFactor = ledP ? ledP.nFactor : 1.25;
+          const vz = comp.type === 'diode_zener' ? comp.props.vz ?? 4.7 : undefined;
+          // Use solved operating point when live & forward conducting, otherwise 1 mA DMM test via evalDiodeIV
+          const liveForward =
+            (psu.enabled || fg.enabled) &&
+            vDiff > 0.05 &&
+            evalDiodeIV(vDiff, is, nFactor, vz).current > 1e-5;
+          const vf = liveForward ? vDiff : solveDiodeDropAtCurrent(1e-3, is, nFactor, vz);
           return { display: `${vf.toFixed(3)} V`, value: vf, unit: 'V', overRange: false, warning: liveWarning };
         }
         return { display: 'OL', value: null, unit: 'V', overRange: true, warning: liveWarning };
@@ -1104,12 +1165,20 @@ function computeDmmReading(
         const effBlk = fm === 'swapped_bc' ? (blkPin === 'b' ? 'c' : blkPin === 'c' ? 'b' : blkPin) : blkPin;
         const basePin = isNpn ? effRed : effBlk;
         const otherPin = isNpn ? effBlk : effRed;
+        const juncV = isNpn ? vDiff : -vDiff;
         if (basePin === 'b') {
           if (otherPin === 'e' && fm !== 'open_base' && fm !== 'open_emitter') {
-            return { display: isNpn ? '0.672 V' : '0.668 V', value: isNpn ? 0.672 : 0.668, unit: 'V', overRange: false, warning: liveWarning };
+            const is = 1e-14;
+            const liveBe = (psu.enabled || fg.enabled) && juncV > 0.05 && evalDiodeIV(juncV, is, 1.05).current > 1e-5;
+            const vf = liveBe ? juncV : solveDiodeDropAtCurrent(1e-3, is, 1.05);
+            return { display: `${vf.toFixed(3)} V`, value: vf, unit: 'V', overRange: false, warning: liveWarning };
           }
           if (otherPin === 'c' && fm !== 'open_base' && fm !== 'open_collector') {
-            return { display: isNpn ? '0.658 V' : '0.654 V', value: isNpn ? 0.658 : 0.654, unit: 'V', overRange: false, warning: liveWarning };
+            // Collector-base junction has ~1.8x larger area than emitter-base in Ebers-Moll
+            const is = 1.8e-14;
+            const liveBc = (psu.enabled || fg.enabled) && juncV > 0.05 && evalDiodeIV(juncV, is, 1.05).current > 1e-5;
+            const vf = liveBc ? juncV : solveDiodeDropAtCurrent(1e-3, is, 1.05);
+            return { display: `${vf.toFixed(3)} V`, value: vf, unit: 'V', overRange: false, warning: liveWarning };
           }
         }
         return { display: 'OL', value: null, unit: 'V', overRange: true, warning: liveWarning };
@@ -1261,10 +1330,12 @@ export function runCircuitSimulation(params: {
   const scopeWindowSec = Math.max(1e-4, 10 * (scope.timePerDivMs / 1000));
   const statsCycles = 2;
   const statsPeriodSec = statsCycles / Math.max(1, activeFreq);
-  // Step finely enough for both stats cycles and scope timebase
+  const exactCycleSamples = hasAcSource
+    ? Math.max(96, Math.round(statsPeriodSec / Math.max(1e-7, scopeWindowSec / 180)))
+    : 160;
+  const dtSec = hasAcSource ? statsPeriodSec / exactCycleSamples : scopeWindowSec / 220;
   const totalCaptureSec = hasAcSource ? Math.max(statsPeriodSec, scopeWindowSec * 1.5) : scopeWindowSec;
-  const dtSec = totalCaptureSec / 220;
-  const captureSteps = Math.max(160, Math.round(totalCaptureSec / dtSec));
+  const captureSteps = Math.max(exactCycleSamples, Math.round(totalCaptureSec / dtSec));
 
   const timesMs: number[] = [];
   const ch1Samples: number[] = [];
@@ -1337,8 +1408,7 @@ export function runCircuitSimulation(params: {
       }
     }
 
-    // Extract exact integer-cycle slice for accurate Vdc, Vac_rms, Ripple, and Phase Shift
-    const exactCycleSamples = Math.max(16, Math.min(rawCh1.length, Math.round(statsPeriodSec / dtSec)));
+    // Extract exact integer-cycle slice (exact dtSec subdivision) for accurate Vdc, Vac_rms, Ripple, and Phase Shift
     ch1StatsArr = rawCh1.slice(0, exactCycleSamples);
     ch2StatsArr = rawCh2.slice(0, exactCycleSamples);
     dmmAcDiffArr = rawDmmDiff.slice(0, exactCycleSamples);
@@ -1481,7 +1551,7 @@ export function runCircuitSimulation(params: {
     } else if (comp.type === 'potentiometer') {
       if (fm !== 'open') {
         const rTot = Math.max(1, comp.props.resistance ?? 10000);
-        const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? 0.5));
+        const w = Math.max(0.01, Math.min(0.99, comp.props.wiper ?? DEFAULT_POTENTIOMETER_WIPER));
         const i1 = (pinVoltages['p1'] - pinVoltages['wiper']) / (rTot * w);
         const i2 = (pinVoltages['wiper'] - pinVoltages['p2']) / (rTot * (1 - w));
         current = Math.abs(i1) >= Math.abs(i2) ? i1 : i2;
@@ -1513,21 +1583,11 @@ export function runCircuitSimulation(params: {
       } else if (fm === 'short') {
         current = vd / 0.1;
       } else {
-        const vfMap: Record<string, number> = {
-          red: 1.8,
-          yellow: 2.0,
-          green: 2.1,
-          blue: 3.0,
-          white: 3.0,
-        };
-        const nFactor =
-          comp.type === 'led'
-            ? (vfMap[comp.props.ledColor ?? 'red'] ?? 1.8) / (VT * Math.log(0.01 / 1e-12))
-            : 1.25;
+        const ledP = comp.type === 'led' ? getLedDiodeParams(comp.props.ledColor) : null;
         const ev = evalDiodeIV(
           vd,
-          comp.type === 'led' ? 1e-12 : 2e-12,
-          nFactor,
+          ledP ? ledP.is : 2e-12,
+          ledP ? ledP.nFactor : 1.25,
           comp.type === 'diode_zener' ? comp.props.vz ?? 4.7 : undefined
         );
         current = ev.current;
@@ -1726,6 +1786,19 @@ export function runCircuitSimulation(params: {
           componentId: comp.id,
         });
       }
+    } else if (comp.type === 'lm35') {
+      const vSupply = pinVoltages['vcc'] - pinVoltages['gnd'];
+      const vOut = pinVoltages['vout'] - pinVoltages['gnd'];
+      current = vOut / 10;
+      if (fm === 'open' || vSupply < 4.0) {
+        diagnostics.push({
+          id: `lm35-supply-${comp.id}`,
+          severity: 'warning',
+          title: `LM35 (${comp.label}) Under-Voltage / Unpowered`,
+          message: `LM35 requires VCC ≥ 4.0 V relative to GND (currently ${vSupply.toFixed(2)} V). Output Vout forced to 0 V.`,
+          componentId: comp.id,
+        });
+      }
     } else if (comp.type === 'dc_supply_tap') {
       current = dcStep.vsCurrents.get(comp.id) ?? 0;
       if ((comp.props.channel ?? 'A') === 'A') psuACurrent += Math.abs(current);
@@ -1811,6 +1884,7 @@ export function runCircuitSimulation(params: {
     components,
     conn,
     dcStep.nodeVoltages,
+    dcStep.nodeExternalConnections,
     dmmAcRmsVoltage,
     dmmAcRmsCurrent,
     psu,

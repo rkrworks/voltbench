@@ -192,7 +192,12 @@ export function computeNotebookCalculations(
 }
 
 export function formatComponentSummaryValue(c: PlacedComponent): string {
-  if (c.type === 'resistor' || c.type === 'variable_resistor' || c.type === 'potentiometer') {
+  if (c.type === 'potentiometer') {
+    const r = c.props.resistance ?? 10000;
+    const w = c.props.wiper ?? 0.5;
+    return `${formatResistance(r)} @ ${Math.round(w * 100)}%`;
+  }
+  if (c.type === 'resistor' || c.type === 'variable_resistor') {
     return formatResistance(c.props.resistance ?? 1000);
   }
   if (c.type === 'capacitor_ceramic' || c.type === 'capacitor_electrolytic') {
