@@ -224,13 +224,13 @@ function safeSaveJson(
 
 function loadSavedTheme(): ThemeMode {
   try {
-    if (typeof localStorage === 'undefined') return 'dark';
+    if (typeof localStorage === 'undefined') return 'light';
     const t = localStorage.getItem(STORAGE_THEME_KEY) as ThemeMode | null;
     if (t === 'light' || t === 'dark' || t === 'system') return t;
   } catch {
     // ignore
   }
-  return 'dark';
+  return 'light';
 }
 
 function uid(prefix: string): string {

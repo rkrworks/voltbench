@@ -78,7 +78,7 @@ export const TopBar: React.FC = () => {
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
 
   const cycleTheme = () => {
-    const order: ThemeMode[] = ['dark', 'light', 'system'];
+    const order: ThemeMode[] = ['light', 'dark', 'system'];
     const next = order[(order.indexOf(theme) + 1) % order.length];
     setTheme(next);
   };
