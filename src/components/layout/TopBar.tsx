@@ -107,13 +107,13 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenShare }) => {
   };
 
   return (
-    <header className="no-print relative flex h-12 shrink-0 items-center justify-between gap-2 border-b border-bench-border bg-bench-surface px-2.5 text-xs">
-      {/* Left: Brand + Sidebar Toggle + Workspace Navigation + View Mode Switcher */}
-      <div className="flex min-w-0 items-center gap-1.5">
+    <header className="no-print relative flex min-h-[56px] shrink-0 items-center justify-between gap-2 border-b border-bench-border bg-bench-surface/95 px-3 py-1.5 text-xs backdrop-blur-sm">
+      {/* Left: Sidebar Toggle + Brand Logo & Author Credit + Workspace Navigation + View Mode Switcher */}
+      <div className="flex min-w-0 items-center gap-2">
         {workspaceView === 'bench' && (
           <button
             onClick={() => setLeftSidebarOpen(!leftSidebarOpen)}
-            className="rounded-sharp p-1.5 text-bench-muted hover:bg-bench-elevated hover:text-bench-ink"
+            className="rounded-sharp border border-transparent p-1.5 text-bench-muted transition-all hover:border-bench-border hover:bg-bench-elevated hover:text-bench-ink active:scale-95"
             title="Toggle Left Sidebar"
             aria-label="Toggle Left Sidebar"
             aria-expanded={leftSidebarOpen}
@@ -122,22 +122,38 @@ export const TopBar: React.FC<TopBarProps> = ({ onOpenShare }) => {
           </button>
         )}
 
-        <div className="flex shrink-0 items-center gap-1.5">
-          <svg className="h-6 w-6 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-            <rect width="24" height="24" rx="5" fill="var(--elevated)" stroke="var(--border-strong)" />
-            <path
-              d="M4.5 12h3.2l2.1-5.2 3.8 10.4L15.8 12h3.7"
-              stroke="var(--accent)"
-              strokeWidth="2"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-          <div className="hidden leading-tight sm:block">
-            <div className="font-semibold tracking-tight text-bench-ink">VoltBench</div>
-            <div className="font-mono text-[9px] text-bench-muted">
-              {workMode === 'independent' ? 'CIRCUIT STUDIO' : `CBIT R-26 • EXP ${exp?.number ?? ''}`}
+        <div className="flex shrink-0 flex-col justify-center pr-1">
+          <div className="flex items-center gap-2">
+            <svg className="h-5 w-5 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <rect width="24" height="24" rx="5" fill="var(--elevated)" stroke="var(--border-strong)" />
+              <path
+                d="M4.5 12h3.2l2.1-5.2 3.8 10.4L15.8 12h3.7"
+                stroke="var(--accent)"
+                strokeWidth="2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+            <div className="flex items-center gap-1.5 leading-none">
+              <span className="text-[13px] font-semibold tracking-tight text-bench-ink">VoltBench</span>
+              <span className="hidden rounded-sharp border border-bench-border bg-bench-panel px-1.5 py-0.5 font-mono text-[9px] font-medium text-bench-muted lg:inline-block">
+                {workMode === 'independent' ? 'CIRCUIT STUDIO' : `CBIT R-26 • EXP ${exp?.number ?? ''}`}
+              </span>
             </div>
+          </div>
+          <div className="mt-0.5 flex flex-col text-[9.5px] leading-[1.2] text-bench-muted">
+            <span className="font-medium text-bench-ink/85">
+              Built by Kaushik Ram Ravuru IT-1 160126737129
+            </span>
+            <span>
+              <a
+                href="mailto:kaushikramcbit@gmail.com"
+                className="font-mono text-bench-accent underline decoration-bench-border-strong underline-offset-2 transition-colors hover:text-bench-accent-hover"
+              >
+                kaushikramcbit@gmail.com
+              </a>{' '}
+              for any queries
+            </span>
           </div>
         </div>
 

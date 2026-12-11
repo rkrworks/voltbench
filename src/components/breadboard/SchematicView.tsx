@@ -272,7 +272,7 @@ export const SchematicView: React.FC = () => {
   }, [components, conn, nodePositions, simulation.nodeVoltages]);
 
   return (
-    <div className="flex h-full flex-col overflow-y-auto bg-bench-bg p-4">
+    <div className="bench-dot-grid flex h-full flex-col overflow-y-auto p-4">
       <div className="mx-auto w-full max-w-5xl space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-2 border-b border-bench-border pb-3">
           <div>

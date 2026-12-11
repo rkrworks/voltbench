@@ -1184,9 +1184,9 @@ export const BreadboardCanvas: React.FC = () => {
   }, [hoveredHole]);
 
   return (
-    <div className="relative flex h-full w-full flex-col overflow-hidden bg-bench-bg">
+    <div className="bench-dot-grid relative flex h-full w-full flex-col overflow-hidden">
       {/* Compact Breadboard Floating Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bench-border bg-bench-surface px-3 py-1.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-bench-border bg-bench-surface/95 px-3 py-1.5 text-xs backdrop-blur-sm">
         <div className="flex items-center gap-1">
           <button
             onClick={() => setActiveTool('select')}
@@ -1414,7 +1414,7 @@ export const BreadboardCanvas: React.FC = () => {
       {/* Main Interactive SVG Breadboard Viewport */}
       <div
         ref={viewportRef}
-        className="relative flex flex-1 items-center justify-center overflow-hidden select-none"
+        className="bench-dot-grid relative flex flex-1 items-center justify-center overflow-hidden select-none"
         onDragOver={(e) => e.preventDefault()}
         onDrop={handleDrop}
       >

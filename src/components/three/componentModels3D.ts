@@ -139,6 +139,129 @@ export class ModelAssetCache {
     return sprite;
   }
 
+  getWorkbenchMatTexture(isDark: boolean): THREE.CanvasTexture {
+    const key = `esd-mat:${isDark ? 'dark' : 'light'}`;
+    const existing = this.textures.get(key);
+    if (existing instanceof THREE.CanvasTexture) return existing;
+
+    const w = 1024;
+    const h = 512;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.fillStyle = isDark ? '#141b26' : '#e7e7e0';
+      ctx.fillRect(0, 0, w, h);
+
+      // Subtle architectural 1cm minor/major grid
+      const step = 32;
+      ctx.strokeStyle = isDark ? 'rgba(255,255,255,0.035)' : 'rgba(17,24,39,0.045)';
+      ctx.lineWidth = 1;
+      for (let x = step; x < w; x += step) {
+        ctx.beginPath();
+        ctx.moveTo(x, 12);
+        ctx.lineTo(x, h - 12);
+        ctx.stroke();
+      }
+      for (let y = step; y < h; y += step) {
+        ctx.beginPath();
+        ctx.moveTo(12, y);
+        ctx.lineTo(w - 12, y);
+        ctx.stroke();
+      }
+
+      // Outer calibration inset hairline
+      ctx.strokeStyle = isDark ? 'rgba(20,184,166,0.18)' : 'rgba(15,118,110,0.2)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(14, 14, w - 28, h - 28);
+
+      // Clean corner tick marks
+      ctx.fillStyle = isDark ? 'rgba(148,163,184,0.35)' : 'rgba(71,85,105,0.42)';
+      ctx.font = '600 13px monospace';
+      ctx.fillText('ESD SAFE WORKBENCH • 2.54mm GRID', 26, h - 24);
+      ctx.textAlign = 'right';
+      ctx.fillText('VOLTBENCH STUDIO', w - 26, h - 24);
+    }
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.anisotropy = this.quality === 'ultra' ? 8 : 4;
+    this.textures.set(key, tex);
+    return tex;
+  }
+
+  getBreadboardSilkscreenTexture(
+    isDark: boolean,
+    boardW: number,
+    boardD: number,
+    pitch: number,
+    cols: number
+  ): THREE.CanvasTexture {
+    const key = `silkscreen:${isDark ? 'dark' : 'light'}`;
+    const existing = this.textures.get(key);
+    if (existing instanceof THREE.CanvasTexture) return existing;
+
+    const w = 2048;
+    const h = 680;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, w, h);
+      const toPxX = (wx: number) => (wx / boardW + 0.5) * w;
+      const toPxY = (wz: number) => (wz / boardD + 0.5) * h;
+
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillStyle = isDark ? 'rgba(203,213,225,0.68)' : 'rgba(51,65,85,0.72)';
+      ctx.font = '600 20px monospace';
+
+      // Column numbers (1, 5, 10, ..., 60, 63) above row a & below row j
+      for (let c = 1; c <= cols; c++) {
+        if (c === 1 || c % 5 === 0 || c === cols) {
+          const wx = (c - (cols + 1) / 2) * pitch;
+          const px = toPxX(wx);
+          ctx.fillText(String(c), px, toPxY(-1.53));
+          ctx.fillText(String(c), px, toPxY(1.53));
+        }
+      }
+
+      // Row letters (a..e, f..j) at left & right edges
+      const rowLetters = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
+      const leftX = toPxX((-cols / 2 - 0.85) * pitch);
+      const rightX = toPxX((cols / 2 + 0.85) * pitch);
+      ctx.font = 'bold 21px monospace';
+      for (let r = 0; r < 10; r++) {
+        const wz = r < 5 ? -0.35 - (4 - r) * pitch : 0.35 + (r - 5) * pitch;
+        const py = toPxY(wz);
+        ctx.fillText(rowLetters[r], leftX, py);
+        ctx.fillText(rowLetters[r], rightX, py);
+      }
+
+      // Power rail polarity glyphs (+ / -)
+      ctx.font = 'bold 28px monospace';
+      const railLabelX = toPxX((-cols / 2 - 0.9) * pitch);
+      const railLabelXRight = toPxX((cols / 2 + 0.9) * pitch);
+      ctx.fillStyle = '#dc2626';
+      ctx.fillText('+', railLabelX, toPxY(-2.15));
+      ctx.fillText('+', railLabelXRight, toPxY(-2.15));
+      ctx.fillText('+', railLabelX, toPxY(1.85));
+      ctx.fillText('+', railLabelXRight, toPxY(1.85));
+
+      ctx.fillStyle = isDark ? '#94a3b8' : '#0f172a';
+      ctx.fillText('−', railLabelX, toPxY(-1.85));
+      ctx.fillText('−', railLabelXRight, toPxY(-1.85));
+      ctx.fillText('−', railLabelX, toPxY(2.15));
+      ctx.fillText('−', railLabelXRight, toPxY(2.15));
+    }
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.anisotropy = this.quality === 'ultra' ? 8 : 4;
+    this.textures.set(key, tex);
+    return tex;
+  }
+
   dispose(): void {
     this.geometries.forEach((g) => g.dispose());
     this.materials.forEach((m) => m.dispose());

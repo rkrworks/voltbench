@@ -85,6 +85,10 @@ export const App: React.FC = () => {
         theme === 'dark' ||
         (theme === 'system' && window.matchMedia('(prefers-color-scheme: dark)').matches);
       root.classList.toggle('dark', dark);
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', dark ? '#0c1017' : '#f3f3ee');
+      }
     };
     apply();
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
@@ -279,10 +283,10 @@ export const App: React.FC = () => {
             {leftSidebarOpen && (
               <>
                 <div
-                  className="fixed inset-0 top-12 z-30 bg-black/40 lg:hidden"
+                  className="fixed inset-0 top-14 z-30 bg-black/40 lg:hidden"
                   onClick={() => setLeftSidebarOpen(false)}
                 />
-                <div className="fixed inset-y-12 left-0 z-40 flex max-w-[85vw] shadow-2xl lg:static lg:z-auto lg:shadow-none">
+                <div className="fixed inset-y-14 left-0 z-40 flex max-w-[85vw] shadow-2xl lg:static lg:z-auto lg:shadow-none">
                   <LeftSidebar />
                 </div>
               </>
@@ -304,10 +308,10 @@ export const App: React.FC = () => {
             {rightSidebarOpen && (
               <>
                 <div
-                  className="fixed inset-0 top-12 z-30 bg-black/40 lg:hidden"
+                  className="fixed inset-0 top-14 z-30 bg-black/40 lg:hidden"
                   onClick={() => setRightSidebarOpen(false)}
                 />
-                <div className="fixed inset-y-12 right-0 z-40 flex max-w-[90vw] shadow-2xl lg:static lg:z-auto lg:shadow-none">
+                <div className="fixed inset-y-14 right-0 z-40 flex max-w-[90vw] shadow-2xl lg:static lg:z-auto lg:shadow-none">
                   <RightSidebar />
                 </div>
               </>

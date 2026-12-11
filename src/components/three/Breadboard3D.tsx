@@ -364,8 +364,10 @@ const Breadboard3D: React.FC = () => {
     setWebglError(null);
 
     const cache = new ModelAssetCache(quality3D);
+    const studioBgHex = isDark ? 0x0c1017 : 0xf3f3ee;
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(isDark ? 0x0b0f16 : 0xe9e9e3);
+    scene.background = new THREE.Color(studioBgHex);
+    scene.fog = new THREE.Fog(studioBgHex, 20, 48);
 
     const camera = new THREE.PerspectiveCamera(
       38,
@@ -376,6 +378,8 @@ const Breadboard3D: React.FC = () => {
     const maxDpr = quality3D === 'low' ? 1 : quality3D === 'balanced' ? 1.5 : 2;
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, maxDpr));
     renderer.setSize(el.clientWidth, el.clientHeight);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = isDark ? 1.08 : 1.02;
     renderer.shadowMap.enabled = quality3D !== 'low';
     if (quality3D !== 'low') {
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -393,61 +397,104 @@ const Breadboard3D: React.FC = () => {
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
-    // Architectural Bench Lighting
+    // Calibrated Architectural Studio Lighting
     const hemi = new THREE.HemisphereLight(
       isDark ? 0xe2e8f0 : 0xffffff,
-      isDark ? 0x1e293b : 0xd6d3d1,
-      quality3D === 'low' ? 0.95 : 0.76
+      isDark ? 0x1a2232 : 0xd9d8cf,
+      quality3D === 'low' ? 1.0 : 0.82
     );
     scene.add(hemi);
 
-    const dirLight = new THREE.DirectionalLight(0xffffff, quality3D === 'ultra' ? 1.1 : quality3D === 'high' ? 1.0 : 0.85);
-    dirLight.position.set(8, 16, 10);
+    const dirLight = new THREE.DirectionalLight(0xffffff, quality3D === 'ultra' ? 1.15 : quality3D === 'high' ? 1.05 : 0.9);
+    dirLight.position.set(7, 15, 9);
     if (quality3D !== 'low') {
       dirLight.castShadow = true;
       const mapSize = quality3D === 'ultra' ? 2048 : quality3D === 'high' ? 1536 : 1024;
       dirLight.shadow.mapSize.set(mapSize, mapSize);
-      dirLight.shadow.camera.left = -10;
-      dirLight.shadow.camera.right = 10;
-      dirLight.shadow.camera.top = 5;
-      dirLight.shadow.camera.bottom = -5;
-      dirLight.shadow.bias = -0.0004;
+      dirLight.shadow.camera.left = -11;
+      dirLight.shadow.camera.right = 11;
+      dirLight.shadow.camera.top = 6;
+      dirLight.shadow.camera.bottom = -6;
+      dirLight.shadow.bias = -0.00035;
     }
     scene.add(dirLight);
 
     if (quality3D === 'high' || quality3D === 'ultra') {
-      const rim = new THREE.DirectionalLight(0x99f6e4, quality3D === 'ultra' ? 0.42 : 0.3);
+      const rim = new THREE.DirectionalLight(isDark ? 0x5eead4 : 0x99f6e4, quality3D === 'ultra' ? 0.45 : 0.32);
       rim.position.set(-10, 7, -9);
       scene.add(rim);
     }
 
-    // Matte Workbench Mat under breadboard
+    // Seamless Infinite Studio Horizon Plane (melts cleanly into scene.fog)
+    const horizonGeo = cache.getGeo('studio-horizon', () => new THREE.PlaneGeometry(90, 90));
+    const horizonMat = new THREE.MeshStandardMaterial({
+      color: studioBgHex,
+      roughness: 0.96,
+      metalness: 0.0,
+    });
+    const horizonMesh = new THREE.Mesh(horizonGeo, horizonMat);
+    horizonMesh.rotation.x = -Math.PI / 2;
+    horizonMesh.position.y = -0.39;
+    horizonMesh.receiveShadow = quality3D !== 'low';
+    scene.add(horizonMesh);
+
+    // Matte Ruled ESD Engineering Workbench Mat under breadboard
+    const deskMatTex = cache.getWorkbenchMatTexture(isDark);
+    const deskMatMtl = new THREE.MeshStandardMaterial({
+      map: deskMatTex,
+      roughness: quality3D === 'ultra' ? 0.65 : 0.85,
+      metalness: 0.03,
+    });
     const deskMesh = new THREE.Mesh(
-      cache.getGeo('desk-mat', () => new THREE.BoxGeometry(24, 0.12, 11)),
-      cache.getMat('desk-mat-mtl', {
-        color: isDark ? 0x111722 : 0xdeded6,
-        roughness: quality3D === 'ultra' ? 0.35 : 0.78,
-        metalness: quality3D === 'ultra' ? 0.08 : 0.02,
-      })
+      cache.getGeo('desk-mat', () => new THREE.BoxGeometry(22.4, 0.08, 9.8)),
+      deskMatMtl
     );
-    deskMesh.position.y = -0.32;
+    deskMesh.position.y = -0.34;
     deskMesh.receiveShadow = quality3D !== 'low';
     scene.add(deskMesh);
 
-    // Breadboard Plastic Chassis
+    // Anodized Metal Mounting Baseplate under ABS Chassis
     const boardW = (BREADBOARD_COLS + 4) * PITCH;
     const boardD = 5.4;
+    const basePlate = new THREE.Mesh(
+      cache.getGeo('board-baseplate', () => new THREE.BoxGeometry(boardW + 0.35, 0.06, boardD + 0.35)),
+      cache.getMat('board-baseplate-mat', {
+        color: isDark ? 0x1e293b : 0xcbd5e1,
+        roughness: 0.42,
+        metalness: 0.55,
+      })
+    );
+    basePlate.position.y = -0.27;
+    basePlate.receiveShadow = quality3D !== 'low';
+    scene.add(basePlate);
+
+    // Breadboard Plastic Chassis
     const boardMesh = new THREE.Mesh(
       cache.getGeo('board-chassis', () => new THREE.BoxGeometry(boardW, 0.5, boardD)),
       cache.getMat('board-chassis-mat', {
-        color: isDark ? 0x1b2230 : 0xf5f2e9,
-        roughness: quality3D === 'ultra' || quality3D === 'high' ? 0.28 : 0.62,
-        metalness: quality3D === 'ultra' ? 0.1 : 0.03,
+        color: isDark ? 0x1b2230 : 0xf6f3eb,
+        roughness: quality3D === 'ultra' || quality3D === 'high' ? 0.32 : 0.62,
+        metalness: quality3D === 'ultra' ? 0.08 : 0.02,
         useNormalMap: quality3D === 'high' || quality3D === 'ultra',
       })
     );
     boardMesh.receiveShadow = quality3D !== 'low';
     scene.add(boardMesh);
+
+    // Crisp Silkscreen Coordinate Layer (cols 1..63, rows a..j, +/- rails)
+    const silkTex = cache.getBreadboardSilkscreenTexture(isDark, boardW, boardD, PITCH, BREADBOARD_COLS);
+    const silkMat = new THREE.MeshBasicMaterial({
+      map: silkTex,
+      transparent: true,
+      depthWrite: false,
+    });
+    const silkPlane = new THREE.Mesh(
+      cache.getGeo('board-silk-plane', () => new THREE.PlaneGeometry(boardW, boardD)),
+      silkMat
+    );
+    silkPlane.rotation.x = -Math.PI / 2;
+    silkPlane.position.y = 0.2512;
+    scene.add(silkPlane);
 
     // Central IC isolation trench
     const trench = new THREE.Mesh(
@@ -619,6 +666,9 @@ const Breadboard3D: React.FC = () => {
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       cache.dispose();
       renderer.dispose();
+      horizonMat.dispose();
+      deskMatMtl.dispose();
+      silkMat.dispose();
     };
   }, [isDark, quality3D, cancelComponentDrag, cancelWireRouteDrag, setQuality3D, pushToast]);
 
@@ -1307,7 +1357,7 @@ const Breadboard3D: React.FC = () => {
 
       {/* Top-left Floating 3D Workbench Toolbar (Tools, Wire Colours, Actions, Heatmap) */}
       <div
-        className="absolute left-3 top-3 flex max-w-[60vw] flex-wrap items-center gap-1.5 rounded-sharp border border-bench-border bg-bench-surface/95 p-1.5 text-[11px] shadow-md"
+        className="absolute left-3 top-3 flex max-w-[60vw] flex-wrap items-center gap-1.5 rounded-panel border border-bench-border bg-bench-surface/88 p-1.5 text-[11px] shadow-sm backdrop-blur-md"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center rounded-sharp border border-bench-border bg-bench-panel p-0.5">
@@ -1436,7 +1486,7 @@ const Breadboard3D: React.FC = () => {
 
       {/* Top-right 3D Camera Presets, Exploded View & 4-Tier Quality Selector */}
       <div
-        className="absolute right-3 top-3 flex flex-wrap items-center gap-1.5 rounded-sharp border border-bench-border bg-bench-surface/95 p-1.5 text-[11px] shadow-md"
+        className="absolute right-3 top-3 flex flex-wrap items-center gap-1.5 rounded-panel border border-bench-border bg-bench-surface/88 p-1.5 text-[11px] shadow-sm backdrop-blur-md"
         onPointerDown={(e) => e.stopPropagation()}
       >
         <div className="flex items-center rounded-sharp border border-bench-border bg-bench-panel p-0.5">
@@ -1488,7 +1538,7 @@ const Breadboard3D: React.FC = () => {
       {/* Pending Wire / Active Probe Top Center Pill */}
       {(activeTool !== 'select' || pendingWireStart) && (
         <div
-          className="absolute left-1/2 top-14 -translate-x-1/2 flex items-center gap-2 rounded-sharp border border-bench-accent/50 bg-bench-surface/95 px-3 py-1 text-[11px] text-bench-ink shadow-md"
+          className="absolute left-1/2 top-14 -translate-x-1/2 flex items-center gap-2 rounded-panel border border-bench-accent/50 bg-bench-surface/90 px-3 py-1 text-[11px] text-bench-ink shadow-sm backdrop-blur-md"
           onPointerDown={(e) => e.stopPropagation()}
         >
           <span>
@@ -1512,7 +1562,7 @@ const Breadboard3D: React.FC = () => {
       )}
 
       {/* Bottom-left Live 3D Telemetry & Controls Hint */}
-      <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-2.5 rounded-sharp border border-bench-border bg-bench-surface/95 px-3 py-1.5 font-mono text-[11px] text-bench-muted shadow-sm">
+      <div className="pointer-events-none absolute bottom-3 left-3 flex flex-wrap items-center gap-2.5 rounded-panel border border-bench-border bg-bench-surface/88 px-3 py-1.5 font-mono text-[11px] text-bench-muted shadow-sm backdrop-blur-md">
         <span>
           Hole:{' '}
           <strong className="text-bench-ink">{hoveredHole3D ? formatHoleLabel(hoveredHole3D) : '—'}</strong>
