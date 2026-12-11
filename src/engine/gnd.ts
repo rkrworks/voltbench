@@ -1,10 +1,15 @@
 import { COMPONENT_LIBRARY } from '../data/components';
 import {
   buildBreadboardConnectivity,
+  formatHoleLabel,
   getComponentPinHoles,
   getIntrinsicStripKey,
+  getSplitAwareStripKey,
+  makeRailHoleId,
   NetlistConnectivity,
+  parseMainHoleId,
   parseRailHoleId,
+  RAIL_COLS,
 } from './breadboard';
 import {
   GndValidationResult,
@@ -13,6 +18,7 @@ import {
   SimulationDiagnostic,
   Wire,
   WireColor,
+  WireRoutePoint,
 } from './types';
 
 export const GND_WIRE_COLOR: WireColor = '#1e293b';
@@ -387,4 +393,203 @@ export function getGroundDiagnostics(
   }
 
   return diags;
+}
+
+/**
+ * Finds the nearest unoccupied hole on the lower ground rail (`bot-`) to keep ground
+ * return wires routed cleanly downward without diagonal crossings.
+ */
+export function findBestLowerGroundRailHole(
+  nearCol: number,
+  components: PlacedComponent[],
+  wires: Wire[],
+  extraOccupied?: Set<HoleId>
+): HoleId {
+  const occupied = new Set<HoleId>(extraOccupied);
+  for (const w of wires) {
+    occupied.add(w.from);
+    occupied.add(w.to);
+  }
+  for (const comp of components) {
+    const def = COMPONENT_LIBRARY[comp.type];
+    if (!def) continue;
+    for (const h of Object.values(getComponentPinHoles(comp, def))) {
+      occupied.add(h);
+    }
+  }
+
+  const sorted = [...RAIL_COLS].sort((a, b) => Math.abs(a - nearCol) - Math.abs(b - nearCol));
+  for (const col of sorted) {
+    const candidate = makeRailHoleId('bot-', col);
+    if (!occupied.has(candidate)) {
+      return candidate;
+    }
+  }
+  return makeRailHoleId('bot-', sorted[0] ?? 10);
+}
+
+/**
+ * Returns true if a wire connects to the lower GND rail (`bot-`) or is a GND return wire
+ * heading toward the bottom half of the breadboard.
+ */
+export function isDownwardGroundWire(wire: Wire): boolean {
+  const rFrom = parseRailHoleId(wire.from);
+  const rTo = parseRailHoleId(wire.to);
+  if (rFrom?.rail === 'bot-' || rTo?.rail === 'bot-') return true;
+  if (wire.color === GND_WIRE_COLOR && !rFrom && !rTo) {
+    // Ground wire between main grid holes that steps downward or shares lower strip
+    const mFrom = parseMainHoleId(wire.from);
+    const mTo = parseMainHoleId(wire.to);
+    if (mFrom && mTo && (mFrom.row >= 5 || mTo.row >= 5)) return true;
+  }
+  return false;
+}
+
+/**
+ * Computes subtle visual downward control points for wires connecting down to the lower GND rail
+ * without modifying electrical connectivity.
+ */
+export function computeDownwardGroundControlPoints(
+  fromHole: HoleId,
+  toHole: HoleId
+): WireRoutePoint[] | undefined {
+  const rFrom = parseRailHoleId(fromHole);
+  const rTo = parseRailHoleId(toHole);
+  if (rFrom?.rail === 'bot-' || rTo?.rail === 'bot-') {
+    return [{ x: 0, y: -0.18, z: 0.28 }];
+  }
+  return undefined;
+}
+
+export interface GroundPathTrace {
+  connectedToGnd: boolean;
+  reachesLowerGndRail: boolean;
+  pathWireIds: string[];
+  pathHoles: HoleId[];
+  targetDescription: string;
+}
+
+/**
+ * Traces whether a terminal hole reaches Node 0 GND, collecting exact wire IDs & holes
+ * along the shortest ground path for 2D/3D hover highlighting.
+ */
+export function traceGroundConnectionPath(
+  holeId: HoleId,
+  components: PlacedComponent[],
+  wires: Wire[],
+  splitRails = false
+): GroundPathTrace {
+  const conn = buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY, [], splitRails);
+  const node = conn.getNodeForHole(holeId);
+  if (node !== 0) {
+    return {
+      connectedToGnd: false,
+      reachesLowerGndRail: false,
+      pathWireIds: [],
+      pathHoles: [],
+      targetDescription: 'Not connected to GND (0 V)',
+    };
+  }
+
+  const startStrip = getSplitAwareStripKey(holeId, splitRails);
+  const gndSymbolStrips = new Map<string, string>();
+  for (const c of components) {
+    if (c.type === 'ground' && c.props.faultMode !== 'open') {
+      const def = COMPONENT_LIBRARY[c.type];
+      const gHole = getComponentPinHoles(c, def)['gnd'];
+      if (gHole) gndSymbolStrips.set(getSplitAwareStripKey(gHole, splitRails), `${c.label} (${formatHoleLabel(gHole)})`);
+    }
+  }
+
+  const isTargetLowerRail = (strip: string) =>
+    strip === 'strip:rail:bot-' || strip === 'strip:rail:bot-:L' || strip === 'strip:rail:bot-:R';
+  const isTargetAnyGnd = (strip: string) =>
+    isTargetLowerRail(strip) ||
+    strip === 'strip:rail:top-' ||
+    strip === 'strip:rail:top-:L' ||
+    strip === 'strip:rail:top-:R' ||
+    strip.startsWith('strip:bench:bench:gnd') ||
+    strip.startsWith('strip:bench:bench:psu') ||
+    gndSymbolStrips.has(strip);
+
+  // Build adjacency of strip -> { nextStrip, wire }
+  const adj = new Map<string, { nextStrip: string; wire: Wire; fromHole: HoleId; toHole: HoleId }[]>();
+  const addEdge = (a: string, b: string, wire: Wire, fromHole: HoleId, toHole: HoleId) => {
+    const arr = adj.get(a) ?? [];
+    arr.push({ nextStrip: b, wire, fromHole, toHole });
+    adj.set(a, arr);
+  };
+  for (const w of wires) {
+    const s1 = getSplitAwareStripKey(w.from, splitRails);
+    const s2 = getSplitAwareStripKey(w.to, splitRails);
+    if (s1 === s2) continue;
+    addEdge(s1, s2, w, w.from, w.to);
+    addEdge(s2, s1, w, w.to, w.from);
+  }
+
+  // BFS from startStrip; prefer reaching Lower GND Rail first, otherwise any GND terminal
+  const bfs = (targetCheck: (s: string) => boolean) => {
+    const visited = new Set<string>([startStrip]);
+    const parent = new Map<string, { prev: string; wire?: Wire; h1: HoleId; h2: HoleId }>();
+    const queue: string[] = [startStrip];
+    while (queue.length > 0) {
+      const curr = queue.shift()!;
+      if (targetCheck(curr)) {
+        const wireIds: string[] = [];
+        const holes: HoleId[] = [holeId];
+        let walk = curr;
+        while (walk !== startStrip) {
+          const step = parent.get(walk);
+          if (!step) break;
+          if (step.wire) wireIds.push(step.wire.id);
+          holes.push(step.h2, step.h1);
+          walk = step.prev;
+        }
+        return { foundStrip: curr, wireIds: wireIds.reverse(), holes };
+      }
+      for (const edge of adj.get(curr) ?? []) {
+        if (!visited.has(edge.nextStrip)) {
+          visited.add(edge.nextStrip);
+          parent.set(edge.nextStrip, {
+            prev: curr,
+            wire: edge.wire,
+            h1: edge.fromHole,
+            h2: edge.toHole,
+          });
+          queue.push(edge.nextStrip);
+        }
+      }
+    }
+    return null;
+  };
+
+  const lowerHit = bfs(isTargetLowerRail);
+  if (lowerHit) {
+    return {
+      connectedToGnd: true,
+      reachesLowerGndRail: true,
+      pathWireIds: lowerHit.wireIds,
+      pathHoles: Array.from(new Set(lowerHit.holes)),
+      targetDescription: 'Connected to Lower GND Rail (− / 0 V)',
+    };
+  }
+  const anyHit = bfs(isTargetAnyGnd);
+  if (anyHit) {
+    const sym = gndSymbolStrips.get(anyHit.foundStrip);
+    return {
+      connectedToGnd: true,
+      reachesLowerGndRail: false,
+      pathWireIds: anyHit.wireIds,
+      pathHoles: Array.from(new Set(anyHit.holes)),
+      targetDescription: sym ? `Connected to ${sym}` : 'Connected to 0 V Reference Rail',
+    };
+  }
+
+  return {
+    connectedToGnd: true,
+    reachesLowerGndRail: false,
+    pathWireIds: [],
+    pathHoles: [holeId],
+    targetDescription: 'On Node 0 (Common 0 V Reference)',
+  };
 }

@@ -1,11 +1,13 @@
 import { COMPONENT_LIBRARY } from '../data/components';
 import {
   buildBreadboardConnectivity,
+  formatHoleLabel,
   getComponentPinHoles,
   getIntrinsicStripKey,
+  parseMainHoleId,
 } from './breadboard';
 import { formatCurrent, formatVoltage } from './colorCode';
-import { getGroundDiagnostics } from './gnd';
+import { findBestLowerGroundRailHole, getGroundDiagnostics } from './gnd';
 import {
   ComponentType,
   HoleId,
@@ -195,19 +197,23 @@ export function analyzeCircuitDiagnostics(params: {
           evidence: `Unconnected pins on ${comp.label}: ${missingMandatory.map((m) => m.pin.label).join(', ')}`,
           suggestion:
             firstMiss.pin.role === 'gnd'
-              ? `Connect ${firstMiss.pin.label} to the Black GND rail with a black jumper wire.`
+              ? `Connect ${firstMiss.pin.label} downward to the Lower GND Rail (− / 0 V) with a black jumper wire.`
               : `Wire ${firstMiss.pin.label} to the appropriate signal or supply node.`,
           certainty: 'high',
           fix:
             firstMiss.pin.role === 'gnd'
-              ? {
-                  label: 'Connect Pin to Top GND Rail',
-                  description: `Add a black GND jumper from ${comp.label} ${firstMiss.pin.label} to Top GND.`,
-                  kind: 'connect_gnd',
-                  componentId: comp.id,
-                  fromHole: firstMiss.hole,
-                  toHole: 'rail:top-:10',
-                }
+              ? (() => {
+                  const pMain = parseMainHoleId(firstMiss.hole);
+                  const dest = findBestLowerGroundRailHole(pMain?.col ?? comp.col, components, wires);
+                  return {
+                    label: 'Route Down to Lower GND Rail',
+                    description: `Add a black GND jumper downward from ${comp.label} ${firstMiss.pin.label} to ${formatHoleLabel(dest)}.`,
+                    kind: 'connect_gnd' as const,
+                    componentId: comp.id,
+                    fromHole: firstMiss.hole,
+                    toHole: dest,
+                  };
+                })()
               : undefined,
         });
       }

@@ -59,15 +59,19 @@ export function formatHoleLabel(holeId: HoleId): string {
   return holeId;
 }
 
+export function getRailHalf(col: number): 'L' | 'R' {
+  return col <= 31 ? 'L' : 'R';
+}
+
 /**
  * Returns the intrinsic electrical strip key of a breadboard hole.
- * - Top/bottom power rails connect horizontally along their entire strip.
+ * - Top/bottom power rails connect horizontally along their entire strip (or per L/R half when splitRails=true).
  * - Main terminal strips connect vertically in groups of 5:
  *   - Top half: rows 0..4 (a..e) in column `col` -> `strip:top:${col}`
  *   - Bottom half: rows 5..9 (f..j) in column `col` -> `strip:bot:${col}`
  * - Central gap electrically isolates rows 0..4 from rows 5..9.
  */
-export function getIntrinsicStripKey(holeId: HoleId): string {
+export function getSplitAwareStripKey(holeId: HoleId, splitRails = false): string {
   const main = parseMainHoleId(holeId);
   if (main) {
     const half = main.row < 5 ? 'top' : 'bot';
@@ -75,16 +79,32 @@ export function getIntrinsicStripKey(holeId: HoleId): string {
   }
   const rail = parseRailHoleId(holeId);
   if (rail) {
-    return `strip:rail:${rail.rail}`;
+    return splitRails ? `strip:rail:${rail.rail}:${getRailHalf(rail.col)}` : `strip:rail:${rail.rail}`;
   }
   return `strip:bench:${holeId}`;
+}
+
+export function getIntrinsicStripKey(holeId: HoleId): string {
+  return getSplitAwareStripKey(holeId, false);
+}
+
+/**
+ * Returns all holes in the same electrically contiguous power-rail segment.
+ */
+export function getRailSegmentHoles(holeId: HoleId, splitRails = false): HoleId[] {
+  const rail = parseRailHoleId(holeId);
+  if (!rail) return [];
+  const half = getRailHalf(rail.col);
+  return RAIL_COLS
+    .filter((c) => !splitRails || getRailHalf(c) === half)
+    .map((c) => makeRailHoleId(rail.rail, c));
 }
 
 /**
  * Computes all breadboard holes intrinsically connected to `holeId`
  * (without wires) for instant hover highlighting.
  */
-export function getIntrinsicConnectedHoles(holeId: HoleId): HoleId[] {
+export function getIntrinsicConnectedHoles(holeId: HoleId, splitRails = false): HoleId[] {
   const main = parseMainHoleId(holeId);
   if (main) {
     const startRow = main.row < 5 ? 0 : 5;
@@ -96,7 +116,7 @@ export function getIntrinsicConnectedHoles(holeId: HoleId): HoleId[] {
   }
   const rail = parseRailHoleId(holeId);
   if (rail) {
-    return RAIL_COLS.map((c) => makeRailHoleId(rail.rail, c));
+    return getRailSegmentHoles(holeId, splitRails);
   }
   return [holeId];
 }
@@ -613,7 +633,8 @@ export function buildBreadboardConnectivity(
   components: PlacedComponent[],
   wires: Wire[],
   componentDefs: Record<string, ComponentDefinition>,
-  extraShortedPairs: [HoleId, HoleId][] = []
+  extraShortedPairs: [HoleId, HoleId][] = [],
+  splitRails = false
 ): NetlistConnectivity {
   const uf = new UnionFind();
   const knownHoles = new Set<HoleId>();
@@ -622,8 +643,8 @@ export function buildBreadboardConnectivity(
   for (const w of wires) {
     knownHoles.add(w.from);
     knownHoles.add(w.to);
-    const s1 = getIntrinsicStripKey(w.from);
-    const s2 = getIntrinsicStripKey(w.to);
+    const s1 = getSplitAwareStripKey(w.from, splitRails);
+    const s2 = getSplitAwareStripKey(w.to, splitRails);
     uf.union(s1, s2);
   }
 
@@ -631,7 +652,7 @@ export function buildBreadboardConnectivity(
   for (const [h1, h2] of extraShortedPairs) {
     knownHoles.add(h1);
     knownHoles.add(h2);
-    uf.union(getIntrinsicStripKey(h1), getIntrinsicStripKey(h2));
+    uf.union(getSplitAwareStripKey(h1, splitRails), getSplitAwareStripKey(h2, splitRails));
   }
 
   const groundRoots = new Set<string>();
@@ -641,8 +662,13 @@ export function buildBreadboardConnectivity(
   groundRoots.add('strip:bench:bench:fg-');
   groundRoots.add('strip:bench:bench:acCT');
   groundRoots.add('strip:bench:bench:myrio_gnd');
-  groundRoots.add('strip:rail:top-');
-  groundRoots.add('strip:rail:bot-');
+  if (splitRails) {
+    // Primary lower-left GND bus stays node 0; other split negative segments stay isolated until bridged
+    groundRoots.add('strip:rail:bot-:L');
+  } else {
+    groundRoots.add('strip:rail:top-');
+    groundRoots.add('strip:rail:bot-');
+  }
 
   // Union all standard instrument reference grounds together
   const gndList = Array.from(groundRoots);
@@ -657,23 +683,29 @@ export function buildBreadboardConnectivity(
     const pinHoles = getComponentPinHoles(comp, def);
     for (const h of Object.values(pinHoles)) {
       knownHoles.add(h);
-      uf.find(getIntrinsicStripKey(h));
+      uf.find(getSplitAwareStripKey(h, splitRails));
     }
 
     if (comp.type === 'ground') {
       if (comp.props.faultMode !== 'open') {
-        const s = getIntrinsicStripKey(pinHoles['gnd']);
+        const s = getSplitAwareStripKey(pinHoles['gnd'], splitRails);
         uf.union(s, gndList[0]);
         groundRoots.add(s);
       }
     } else if (comp.type === 'switch_spst' || comp.type === 'push_button') {
       if (comp.props.faultMode !== 'open' && (comp.props.closed || comp.props.faultMode === 'short')) {
-        uf.union(getIntrinsicStripKey(pinHoles['p1']), getIntrinsicStripKey(pinHoles['p2']));
+        uf.union(
+          getSplitAwareStripKey(pinHoles['p1'], splitRails),
+          getSplitAwareStripKey(pinHoles['p2'], splitRails)
+        );
       }
     } else if (comp.type === 'switch_spdt') {
       if (comp.props.faultMode !== 'open') {
         const target = comp.props.spdtThrow === 'B' ? pinHoles['b'] : pinHoles['a'];
-        uf.union(getIntrinsicStripKey(pinHoles['com']), getIntrinsicStripKey(target));
+        uf.union(
+          getSplitAwareStripKey(pinHoles['com'], splitRails),
+          getSplitAwareStripKey(target, splitRails)
+        );
       }
     }
   }
@@ -685,7 +717,7 @@ export function buildBreadboardConnectivity(
   let nextNode = 1;
 
   const getNodeForHole = (holeId: HoleId): number => {
-    const strip = getIntrinsicStripKey(holeId);
+    const strip = getSplitAwareStripKey(holeId, splitRails);
     const root = uf.find(strip);
     if (!rootToNode.has(root)) {
       rootToNode.set(root, nextNode++);
@@ -699,12 +731,12 @@ export function buildBreadboardConnectivity(
   }
 
   const getConnectedHoles = (holeId: HoleId, allHoles: HoleId[]): HoleId[] => {
-    const targetRoot = uf.find(getIntrinsicStripKey(holeId));
-    const connected = new Set<HoleId>(getIntrinsicConnectedHoles(holeId));
+    const targetRoot = uf.find(getSplitAwareStripKey(holeId, splitRails));
+    const connected = new Set<HoleId>(getIntrinsicConnectedHoles(holeId, splitRails));
     for (const h of allHoles) {
-      if (uf.find(getIntrinsicStripKey(h)) === targetRoot) {
+      if (uf.find(getSplitAwareStripKey(h, splitRails)) === targetRoot) {
         connected.add(h);
-        for (const ih of getIntrinsicConnectedHoles(h)) {
+        for (const ih of getIntrinsicConnectedHoles(h, splitRails)) {
           connected.add(ih);
         }
       }

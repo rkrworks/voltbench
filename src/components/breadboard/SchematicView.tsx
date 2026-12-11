@@ -1,10 +1,12 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import { COMPONENT_LIBRARY } from '../../data/components';
 import { EXPERIMENTS } from '../../data/experiments';
-import { buildBreadboardConnectivity, getComponentPinHoles } from '../../engine/breadboard';
+import { buildBreadboardConnectivity, formatHoleLabel, getComponentPinHoles } from '../../engine/breadboard';
 import { formatCurrent, formatResistance, formatVoltage } from '../../engine/colorCode';
+import { buildTerminalInspection } from '../../engine/terminalTooltip';
 import { PlacedComponent } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
+import { HoverTooltip, HoverTooltipTarget } from './HoverTooltip';
 
 /**
  * Renders recognizable IEC/IEEE schematic symbols inside a 92x58 local coordinate box.
@@ -203,18 +205,27 @@ export const SchematicView: React.FC = () => {
   const {
     components,
     wires,
+    psu,
+    fg,
+    splitRails,
     activeExperimentId,
     simulation,
     selectComponent,
     selectedComponentId,
     selectedWireId,
     selectWire,
+    routeHoleToLowerGroundRail,
     workMode,
   } = useLabStore();
+  const [tooltip, setTooltip] = useState<{ target: HoverTooltipTarget; x: number; y: number; pinned?: boolean }>({
+    target: null,
+    x: 0,
+    y: 0,
+  });
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
   const conn = useMemo(
-    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY),
-    [components, wires]
+    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY, [], splitRails),
+    [components, wires, splitRails]
   );
 
   // Compute deterministic schematic layout grid positions synced to component breadboard columns
@@ -398,6 +409,73 @@ export const SchematicView: React.FC = () => {
                       >
                         {simC ? `${formatCurrent(simC.current)}${simC.region ? ` • ${simC.region}` : ''}` : def?.shortName}
                       </text>
+                      {/* Interactive synchronized terminal pins for hover/touch/keyboard inspection */}
+                      {def &&
+                        (() => {
+                          const pinHoles = getComponentPinHoles(comp, def);
+                          return def.pins.map((pin, idx) => {
+                            const pHole = pinHoles[pin.id];
+                            if (!pHole) return null;
+                            const px = idx % 2 === 0 ? 12 : 84;
+                            const py = 28 + Math.floor(idx / 2) * 12;
+                            return (
+                              <circle
+                                key={`sch-pin-${comp.id}-${pin.id}`}
+                                cx={px}
+                                cy={py}
+                                r={5}
+                                fill="var(--surface)"
+                                stroke="var(--accent)"
+                                strokeWidth={1.3}
+                                className="cursor-pointer focus:outline-none"
+                                tabIndex={0}
+                                role="button"
+                                aria-label={`${comp.label} ${pin.label} (${formatHoleLabel(pHole)})`}
+                                onMouseEnter={(e) => {
+                                  const tData = buildTerminalInspection({
+                                    holeId: pHole,
+                                    compPin: { comp, pinId: pin.id },
+                                    components,
+                                    wires,
+                                    sim: simulation,
+                                    psu,
+                                    fg,
+                                    conn,
+                                    splitRails,
+                                  });
+                                  setTooltip({
+                                    target: { kind: 'terminal', data: tData },
+                                    x: e.clientX,
+                                    y: e.clientY,
+                                  });
+                                }}
+                                onMouseLeave={() =>
+                                  setTooltip((prev) => (prev.pinned ? prev : { target: null, x: 0, y: 0 }))
+                                }
+                                onFocus={(e) => {
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const tData = buildTerminalInspection({
+                                    holeId: pHole,
+                                    compPin: { comp, pinId: pin.id },
+                                    components,
+                                    wires,
+                                    sim: simulation,
+                                    psu,
+                                    fg,
+                                    conn,
+                                    splitRails,
+                                  });
+                                  setTooltip({
+                                    target: { kind: 'terminal', data: tData },
+                                    x: rect.left + rect.width / 2,
+                                    y: rect.top + rect.height / 2,
+                                    pinned: true,
+                                  });
+                                }}
+                              />
+                            );
+                          });
+                        })()}
                     </g>
                   );
                 })}
@@ -507,6 +585,17 @@ export const SchematicView: React.FC = () => {
           </div>
         )}
       </div>
+      <HoverTooltip
+        target={tooltip.target}
+        x={tooltip.x}
+        y={tooltip.y}
+        pinned={Boolean(tooltip.pinned)}
+        onDismiss={() => setTooltip({ target: null, x: 0, y: 0 })}
+        onRouteToLowerGnd={(holeId, label) => {
+          routeHoleToLowerGroundRail(holeId, label);
+          setTooltip({ target: null, x: 0, y: 0 });
+        }}
+      />
     </div>
   );
 };

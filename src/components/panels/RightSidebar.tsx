@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowDownToLine,
   BookMarked,
   Bot,
   Bug,
@@ -33,6 +34,8 @@ import {
   formatVoltage,
   getResistorColorBands,
 } from '../../engine/colorCode';
+import { getComponentPinHoles } from '../../engine/breadboard';
+import { getComponentPinTerminalMeta, buildTerminalInspection } from '../../engine/terminalTooltip';
 import { getLdrResistance } from '../../engine/solver';
 import { WireColor } from '../../engine/types';
 import { CHALLENGES } from '../../engine/verifier';
@@ -59,6 +62,9 @@ export const RightSidebar: React.FC = () => {
     triggerCameraCommand,
     setCopilotHighlights,
     psu,
+    fg,
+    splitRails,
+    routeHoleToLowerGroundRail,
     updatePsu,
     diagnostics,
     applyDiagnosticFix,
@@ -785,31 +791,96 @@ export const RightSidebar: React.FC = () => {
                   </div>
                 )}
 
-                {/* Live Simulated Pin Voltages & Branch Current */}
-                {selectedSim && (
-                  <div className="rounded-panel border border-bench-border bg-bench-panel p-2.5 font-mono text-[11px] tabular-nums">
-                    <div className="mb-1.5 font-sans text-[11px] font-semibold text-bench-ink">
-                      Live Simulation Telemetry
+                {/* Unified Terminal Pin Breakdown & Live Simulation Telemetry */}
+                {selectedDef && (
+                  <div className="rounded-panel border border-bench-border bg-bench-panel p-2.5 text-[11px] tabular-nums">
+                    <div className="mb-1.5 flex items-center justify-between font-sans text-[11px] font-semibold text-bench-ink">
+                      <span>Terminal Pins & Live Voltages</span>
+                      {selectedSim && (
+                        <span className="font-mono text-[10px] text-bench-accent">
+                          {formatCurrent(selectedSim.current)}
+                        </span>
+                      )}
                     </div>
-                    <div className="space-y-1">
-                      {Object.entries(selectedSim.pinVoltages).map(([pid, v]) => (
-                        <div key={pid} className="flex justify-between">
-                          <span className="text-bench-muted">Pin {pid.toUpperCase()}</span>
-                          <span className="text-bench-ink">{formatVoltage(v)}</span>
-                        </div>
-                      ))}
-                      <div className="mt-1 flex justify-between border-t border-bench-border pt-1 text-bench-accent">
-                        <span>Current</span>
-                        <span>{formatCurrent(selectedSim.current)}</span>
-                      </div>
-                      <div className="flex justify-between text-bench-muted">
-                        <span>Power</span>
-                        <span>{(selectedSim.power * 1000).toFixed(2)} mW</span>
-                      </div>
-                      {selectedSim.region && (
-                        <div className="flex justify-between text-bench-amber">
-                          <span>Region</span>
-                          <span>{selectedSim.region}</span>
+                    <div className="space-y-1.5">
+                      {(() => {
+                        const pinHoles = getComponentPinHoles(selectedComp, selectedDef);
+                        return selectedDef.pins.map((p) => {
+                          const hole = pinHoles[p.id];
+                          if (!hole) return null;
+                          const info = buildTerminalInspection({
+                            holeId: hole,
+                            compPin: { comp: selectedComp, pinId: p.id },
+                            components,
+                            wires,
+                            sim: simulation,
+                            psu,
+                            fg,
+                            splitRails,
+                          });
+                          const meta = getComponentPinTerminalMeta(
+                            selectedComp,
+                            p.id,
+                            components,
+                            wires,
+                            psu,
+                            fg
+                          );
+                          return (
+                            <div
+                              key={p.id}
+                              className="rounded-sharp border border-bench-border bg-bench-surface p-1.5"
+                            >
+                              <div className="flex items-center justify-between gap-1.5 font-mono text-[10px]">
+                                <span className="font-semibold text-bench-ink">
+                                  Pin {meta.pinNumber} · {meta.terminalName}
+                                </span>
+                                <span className="font-bold text-bench-accent">
+                                  {formatVoltage(info.simulatedVoltage ?? 0)}
+                                </span>
+                              </div>
+                              <div className="mt-0.5 flex flex-wrap items-center justify-between gap-1 text-[9.5px]">
+                                <span
+                                  className={`rounded-sharp px-1 py-0.2 font-mono font-semibold ${
+                                    meta.polarity === 'positive'
+                                      ? 'bg-red-500/12 text-red-700 dark:text-red-300'
+                                      : meta.polarity === 'negative'
+                                        ? 'bg-blue-500/12 text-blue-700 dark:text-blue-300'
+                                        : meta.polarity === 'ground'
+                                          ? 'bg-slate-900 text-white'
+                                          : 'bg-bench-elevated text-bench-muted'
+                                  }`}
+                                >
+                                  {meta.polarityText}
+                                </span>
+                                <span className="font-mono text-bench-muted">
+                                  {formatHoleLabel(hole)} •{' '}
+                                  {info.netNode === 0 ? 'GND' : info.isFloating ? 'Floating' : `N${info.netNode}`}
+                                </span>
+                              </div>
+                              <p className="mt-1 text-[10px] leading-snug text-bench-muted">
+                                {meta.functionDescription}
+                              </p>
+                              {info.canRouteToLowerGnd && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    routeHoleToLowerGroundRail(hole, `${selectedComp.label} GND`)
+                                  }
+                                  className="mt-1.5 flex w-full items-center justify-center gap-1 rounded-sharp bg-slate-900 px-2 py-1 text-[10px] font-medium text-white hover:bg-slate-800"
+                                >
+                                  <ArrowDownToLine className="h-3 w-3" />
+                                  Route Down to Lower GND Rail
+                                </button>
+                              )}
+                            </div>
+                          );
+                        });
+                      })()}
+                      {selectedSim && (
+                        <div className="mt-1 flex justify-between border-t border-bench-border pt-1 font-mono text-[10px] text-bench-muted">
+                          <span>Power: {(selectedSim.power * 1000).toFixed(2)} mW</span>
+                          {selectedSim.region && <span className="text-bench-amber">{selectedSim.region}</span>}
                         </div>
                       )}
                     </div>

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   Copy,
   Download,
   Layers,
@@ -39,7 +40,8 @@ import {
 } from '../../engine/colorCode';
 import { buildConnectionGuide } from '../../engine/connectionGuide';
 import { buildComponentExplanation, buildWireExplanation } from '../../engine/explanations';
-import { getGroundPinHoles, isGroundTerminalHole } from '../../engine/gnd';
+import { getGroundPinHoles, isDownwardGroundWire } from '../../engine/gnd';
+import { buildTerminalInspection } from '../../engine/terminalTooltip';
 import { HeatmapMode, HoleId, PlacedComponent, WireColor } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
 import { HoverTooltip, HoverTooltipTarget } from './HoverTooltip';
@@ -166,18 +168,45 @@ function get2DHeatmapStroke(
 
 interface StaticGridProps {
   isDark: boolean;
+  splitRails: boolean;
   onHoleEnter: (hole: HoleId, clientX: number, clientY: number) => void;
   onHoleLeave: () => void;
   onHoleClick: (hole: HoleId) => void;
+  onHoleFocus: (hole: HoleId, el: Element) => void;
 }
 
 const StaticBreadboardGrid = React.memo<StaticGridProps>(
-  ({ isDark, onHoleEnter, onHoleLeave, onHoleClick }) => {
+  ({ isDark, splitRails, onHoleEnter, onHoleLeave, onHoleClick, onHoleFocus }) => {
     const boardBg = isDark ? '#161b24' : '#f4f1e8';
     const boardStroke = isDark ? '#2a3342' : '#cfc8b6';
     const holeFill = isDark ? '#0a0d12' : '#2d2b26';
     const trenchFill = isDark ? '#0e1219' : '#e6e1d3';
     const textSilk = isDark ? '#78869b' : '#57534e';
+    const splitMidX = BOARD_PAD_X + 31 * PITCH;
+    const gndRailStroke = isDark ? '#3b82f6' : '#1d4ed8';
+
+    const renderStripe = (y: number, color: string, width = 2.2) => {
+      if (!splitRails) {
+        return (
+          <line
+            x1={BOARD_PAD_X}
+            y1={y}
+            x2={BOARD_W - BOARD_PAD_X}
+            y2={y}
+            stroke={color}
+            strokeWidth={width}
+            opacity={0.9}
+          />
+        );
+      }
+      return (
+        <g>
+          <line x1={BOARD_PAD_X} y1={y} x2={splitMidX - 10} y2={y} stroke={color} strokeWidth={width} opacity={0.9} />
+          <line x1={splitMidX + 10} y1={y} x2={BOARD_W - BOARD_PAD_X} y2={y} stroke={color} strokeWidth={width} opacity={0.9} />
+          <rect x={splitMidX - 4} y={y - 3} width={8} height={6} rx={1} fill={boardStroke} opacity={0.75} />
+        </g>
+      );
+    };
 
     return (
       <g>
@@ -194,17 +223,17 @@ const StaticBreadboardGrid = React.memo<StaticGridProps>(
           data-bg="true"
         />
 
-        {/* Top Power Rail Stripes (+V Red, GND Black) */}
-        <line x1={BOARD_PAD_X} y1={RAIL_TOP_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.9} />
-        <line x1={BOARD_PAD_X} y1={RAIL_TOP_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_TOP_NEG_Y + 7} stroke="#090d16" strokeWidth={2.4} opacity={0.95} />
+        {/* Top Power Rail Stripes (+V Red, −/GND Blue) */}
+        {renderStripe(RAIL_TOP_POS_Y - 7, '#ef4444', 2)}
+        {renderStripe(RAIL_TOP_NEG_Y + 7, gndRailStroke, 2.3)}
         <text x={28} y={RAIL_TOP_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
-        <text x={22} y={RAIL_TOP_NEG_Y + 3.5} fontSize={8} fontWeight={700} fill={isDark ? '#e2e8f0' : '#090d16'} fontFamily="JetBrains Mono, monospace">GND</text>
+        <text x={20} y={RAIL_TOP_NEG_Y + 3.5} fontSize={7.5} fontWeight={700} fill={gndRailStroke} fontFamily="JetBrains Mono, monospace">−GND</text>
 
-        {/* Bottom Power Rail Stripes (+V Red, GND Black) */}
-        <line x1={BOARD_PAD_X} y1={RAIL_BOT_POS_Y - 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_POS_Y - 7} stroke="#ef4444" strokeWidth={2} opacity={0.9} />
-        <line x1={BOARD_PAD_X} y1={RAIL_BOT_NEG_Y + 7} x2={BOARD_W - BOARD_PAD_X} y2={RAIL_BOT_NEG_Y + 7} stroke="#090d16" strokeWidth={2.4} opacity={0.95} />
+        {/* Bottom Power Rail Stripes (+V Red, −/GND Blue) */}
+        {renderStripe(RAIL_BOT_POS_Y - 7, '#ef4444', 2)}
+        {renderStripe(RAIL_BOT_NEG_Y + 7, gndRailStroke, 2.5)}
         <text x={28} y={RAIL_BOT_POS_Y + 4} fontSize={12} fontWeight={700} fill="#ef4444">+</text>
-        <text x={22} y={RAIL_BOT_NEG_Y + 3.5} fontSize={8} fontWeight={700} fill={isDark ? '#e2e8f0' : '#090d16'} fontFamily="JetBrains Mono, monospace">GND</text>
+        <text x={20} y={RAIL_BOT_NEG_Y + 3.5} fontSize={7.5} fontWeight={700} fill={gndRailStroke} fontFamily="JetBrains Mono, monospace">⏚GND</text>
 
         {/* Central DIP IC Isolation Trench */}
         <rect
@@ -282,8 +311,18 @@ const StaticBreadboardGrid = React.memo<StaticGridProps>(
                 stroke={boardStroke}
                 strokeWidth={0.7}
                 className="cursor-pointer"
+                tabIndex={0}
+                role="button"
+                aria-label={formatHoleLabel(hId)}
                 onMouseEnter={(e) => onHoleEnter(hId, e.clientX, e.clientY)}
                 onMouseLeave={onHoleLeave}
+                onFocus={(e) => onHoleFocus(hId, e.currentTarget)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onHoleClick(hId);
+                  }
+                }}
                 onClick={(e) => {
                   e.stopPropagation();
                   onHoleClick(hId);
@@ -350,8 +389,13 @@ export const BreadboardCanvas: React.FC = () => {
     showVoltageOverlay,
     dmm,
     scope,
+    psu,
+    fg,
     simulation,
     theme,
+    splitRails,
+    toggleSplitRails,
+    routeHoleToLowerGroundRail,
     activeFaultSession,
     copilotHighlightHoles,
     setActiveTool,
@@ -419,7 +463,21 @@ export const BreadboardCanvas: React.FC = () => {
     x: 0,
     y: 0,
   });
+  const [pinnedTooltip, setPinnedTooltip] = useState<{
+    target: HoverTooltipTarget;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [hoverHighlights, setHoverHighlights] = useState<{
+    pinHole: HoleId | null;
+    wireIds: string[];
+    groundWireIds: string[];
+    isPositiveRail?: boolean;
+    isGroundRail?: boolean;
+  }>({ pinHole: null, wireIds: [], groundWireIds: [] });
   const touchTimerRef = useRef<number | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const pendingHoverKeyRef = useRef<string>('');
 
   const clearTouchTimer = useCallback(() => {
     if (touchTimerRef.current !== null) {
@@ -427,6 +485,32 @@ export const BreadboardCanvas: React.FC = () => {
       touchTimerRef.current = null;
     }
   }, []);
+
+  const scheduleTooltip = useCallback(
+    (key: string, next: { target: HoverTooltipTarget; x: number; y: number }) => {
+      if (hoverTimerRef.current && pendingHoverKeyRef.current !== key) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      if (!next.target) {
+        pendingHoverKeyRef.current = '';
+        setTooltip((prev) => (prev.target ? { ...prev, target: null } : prev));
+        return;
+      }
+      if (pendingHoverKeyRef.current === key && !hoverTimerRef.current) {
+        setTooltip(next);
+        return;
+      }
+      pendingHoverKeyRef.current = key;
+      if (!hoverTimerRef.current) {
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null;
+          setTooltip(next);
+        }, 65);
+      }
+    },
+    []
+  );
 
   const replicateTargetHoles = useMemo<Set<HoleId>>(() => {
     if (workMode !== 'replicate') return new Set();
@@ -448,9 +532,36 @@ export const BreadboardCanvas: React.FC = () => {
 
   // Build connectivity for hover node highlighting
   const conn = useMemo(
-    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY),
-    [components, wires]
+    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY, [], splitRails),
+    [components, wires, splitRails]
   );
+
+  const selectedRouteableGnd = useMemo(() => {
+    if (!selectedComponentId) return null;
+    const comp = components.find((c) => c.id === selectedComponentId);
+    const def = comp ? COMPONENT_LIBRARY[comp.type] : undefined;
+    if (!comp || !def) return null;
+    const ph = getComponentPinHoles(comp, def);
+    for (const p of def.pins) {
+      const h = ph[p.id];
+      if (!h) continue;
+      const info = buildTerminalInspection({
+        holeId: h,
+        compPin: { comp, pinId: p.id },
+        components,
+        wires,
+        sim: simulation,
+        psu,
+        fg,
+        conn,
+        splitRails,
+      });
+      if (info.canRouteToLowerGnd) {
+        return { holeId: h, compLabel: comp.label, pinLabel: info.terminalName };
+      }
+    }
+    return null;
+  }, [selectedComponentId, components, wires, simulation, psu, fg, conn, splitRails]);
 
   const highlightedHoles = useMemo(() => {
     if (!hoveredHole) return new Set<HoleId>();
@@ -515,32 +626,73 @@ export const BreadboardCanvas: React.FC = () => {
   const handleHoleEnter = useCallback(
     (hole: HoleId, clientX: number, clientY: number) => {
       setHoveredHole(hole);
-      const rail = parseRailHoleId(hole);
-      if (rail && (rail.rail === 'top-' || rail.rail === 'bot-')) {
-        setTooltip({
-          target: {
-            kind: 'gnd_hole',
-            hole,
-            label: rail.rail === 'top-' ? 'Top GND Rail' : 'Bottom GND Rail',
-          },
-          x: clientX,
-          y: clientY,
-        });
-      } else if (isGroundTerminalHole(hole, components, wires)) {
-        setTooltip({
-          target: { kind: 'gnd_hole', hole, label: 'GND Strip (0 V)' },
-          x: clientX,
-          y: clientY,
-        });
-      }
+      if (hideFaultDetails) return;
+      const tData = buildTerminalInspection({
+        holeId: hole,
+        components,
+        wires,
+        sim: simulation,
+        psu,
+        fg,
+        conn,
+        splitRails,
+      });
+      setHoverHighlights({
+        pinHole: hole,
+        wireIds: tData.connectedWireIds,
+        groundWireIds: tData.groundPathWireIds,
+        isPositiveRail: tData.railInfo ? tData.polarity === 'positive' : false,
+        isGroundRail: tData.railInfo ? tData.polarity === 'ground' || tData.polarity === 'negative' : false,
+      });
+      scheduleTooltip(`hole:${hole}`, {
+        target: { kind: 'terminal', data: tData },
+        x: clientX,
+        y: clientY,
+      });
     },
-    [setHoveredHole, components, wires]
+    [setHoveredHole, hideFaultDetails, components, wires, simulation, psu, fg, conn, splitRails, scheduleTooltip]
   );
   const handleHoleLeave = useCallback(() => {
     setHoveredHole(null);
-    setTooltip((prev) => (prev.target?.kind === 'gnd_hole' ? { ...prev, target: null } : prev));
-  }, [setHoveredHole]);
-  const handleHoleClickCb = useCallback((hole: HoleId) => handleHoleClick(hole), [handleHoleClick]);
+    setHoverHighlights({ pinHole: null, wireIds: [], groundWireIds: [] });
+    scheduleTooltip('', { target: null, x: 0, y: 0 });
+  }, [setHoveredHole, scheduleTooltip]);
+  const handleHoleFocus = useCallback(
+    (hole: HoleId, el: Element) => {
+      setHoveredHole(hole);
+      if (hideFaultDetails) return;
+      const rect = el.getBoundingClientRect();
+      const tData = buildTerminalInspection({
+        holeId: hole,
+        components,
+        wires,
+        sim: simulation,
+        psu,
+        fg,
+        conn,
+        splitRails,
+      });
+      setHoverHighlights({
+        pinHole: hole,
+        wireIds: tData.connectedWireIds,
+        groundWireIds: tData.groundPathWireIds,
+        isPositiveRail: tData.railInfo ? tData.polarity === 'positive' : false,
+        isGroundRail: tData.railInfo ? tData.polarity === 'ground' || tData.polarity === 'negative' : false,
+      });
+      setPinnedTooltip({
+        target: { kind: 'terminal', data: tData },
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+      });
+    },
+    [setHoveredHole, hideFaultDetails, components, wires, simulation, psu, fg, conn, splitRails]
+  );
+  const handleHoleClickCb = useCallback(
+    (hole: HoleId) => {
+      handleHoleClick(hole);
+    },
+    [handleHoleClick]
+  );
 
   const handlePointerDownCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button === 1 || (e.button === 0 && e.shiftKey)) {
@@ -552,6 +704,7 @@ export const BreadboardCanvas: React.FC = () => {
     if (e.target === svgRef.current || (e.target as Element).getAttribute('data-bg') === 'true') {
       selectComponent(null);
       selectWire(null);
+      setPinnedTooltip(null);
       if (pendingWireStart) cancelWire();
     }
   };
@@ -1136,6 +1289,115 @@ export const BreadboardCanvas: React.FC = () => {
               {p.pid.toUpperCase()}
             </text>
           ))}
+
+        {/* Individual Pin Hover / Touch-Tap / Keyboard Focus Hit Targets */}
+        {!hideFaultDetails &&
+          pinCoords.map((p) => {
+            const pinDef = def.pins.find((d) => d.id === p.pid);
+            const isPinHi = hoverHighlights.pinHole === p.hole;
+            return (
+              <circle
+                key={`pinhit-${p.pid}`}
+                cx={p.x}
+                cy={p.y}
+                r={7}
+                fill={isPinHi ? 'rgba(245, 158, 11, 0.25)' : 'transparent'}
+                stroke={isPinHi ? '#f59e0b' : 'transparent'}
+                strokeWidth={1.6}
+                className="cursor-pointer focus:outline-none"
+                tabIndex={0}
+                role="button"
+                aria-label={`${comp.label} ${pinDef?.label ?? p.pid} at ${formatHoleLabel(p.hole)}`}
+                onMouseEnter={(e) => {
+                  e.stopPropagation();
+                  if (draggingCompId) return;
+                  const tData = buildTerminalInspection({
+                    holeId: p.hole,
+                    compPin: { comp, pinId: p.pid },
+                    components,
+                    wires,
+                    sim: simulation,
+                    psu,
+                    fg,
+                    conn,
+                    splitRails,
+                  });
+                  setHoveredHole(p.hole);
+                  setHoverHighlights({
+                    pinHole: p.hole,
+                    wireIds: tData.connectedWireIds,
+                    groundWireIds: tData.groundPathWireIds,
+                    isPositiveRail: tData.polarity === 'positive',
+                    isGroundRail: tData.polarity === 'ground',
+                  });
+                  scheduleTooltip(`pin:${comp.id}:${p.pid}`, {
+                    target: { kind: 'terminal', data: tData },
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
+                }}
+                onMouseMove={(e) => {
+                  if (draggingCompId) return;
+                  setTooltip((prev) => (prev.target ? { ...prev, x: e.clientX, y: e.clientY } : prev));
+                }}
+                onMouseLeave={() => {
+                  setHoveredHole(null);
+                  setHoverHighlights({ pinHole: null, wireIds: [], groundWireIds: [] });
+                  scheduleTooltip('', { target: null, x: 0, y: 0 });
+                }}
+                onFocus={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const tData = buildTerminalInspection({
+                    holeId: p.hole,
+                    compPin: { comp, pinId: p.pid },
+                    components,
+                    wires,
+                    sim: simulation,
+                    psu,
+                    fg,
+                    conn,
+                    splitRails,
+                  });
+                  setHoveredHole(p.hole);
+                  setHoverHighlights({
+                    pinHole: p.hole,
+                    wireIds: tData.connectedWireIds,
+                    groundWireIds: tData.groundPathWireIds,
+                    isPositiveRail: tData.polarity === 'positive',
+                    isGroundRail: tData.polarity === 'ground',
+                  });
+                  setPinnedTooltip({
+                    target: { kind: 'terminal', data: tData },
+                    x: rect.left + rect.width / 2,
+                    y: rect.top + rect.height / 2,
+                  });
+                }}
+                onTouchStart={(e) => {
+                  const touch = e.touches[0];
+                  if (!touch) return;
+                  e.stopPropagation();
+                  clearTouchTimer();
+                  const tData = buildTerminalInspection({
+                    holeId: p.hole,
+                    compPin: { comp, pinId: p.pid },
+                    components,
+                    wires,
+                    sim: simulation,
+                    psu,
+                    fg,
+                    conn,
+                    splitRails,
+                  });
+                  setHoveredHole(p.hole);
+                  setPinnedTooltip({
+                    target: { kind: 'terminal', data: tData },
+                    x: touch.clientX,
+                    y: touch.clientY,
+                  });
+                }}
+              />
+            );
+          })}
       </g>
     );
   };
@@ -1176,12 +1438,13 @@ export const BreadboardCanvas: React.FC = () => {
     }
     const rail = parseRailHoleId(hoveredHole);
     if (rail) {
-      const pLeft = holeToXY(makeRailHoleId(rail.rail, RAIL_COLS[0]));
-      const pRight = holeToXY(makeRailHoleId(rail.rail, RAIL_COLS[RAIL_COLS.length - 1]));
+      const colsInSeg = RAIL_COLS.filter((c) => !splitRails || (rail.col <= 31 ? c <= 31 : c >= 33));
+      const pLeft = holeToXY(makeRailHoleId(rail.rail, colsInSeg[0] ?? RAIL_COLS[0]));
+      const pRight = holeToXY(makeRailHoleId(rail.rail, colsInSeg[colsInSeg.length - 1] ?? RAIL_COLS[RAIL_COLS.length - 1]));
       return { x1: pLeft.x, y1: pLeft.y, x2: pRight.x, y2: pRight.y };
     }
     return null;
-  }, [hoveredHole]);
+  }, [hoveredHole, splitRails]);
 
   return (
     <div className="bench-dot-grid relative flex h-full w-full flex-col overflow-hidden">
@@ -1336,6 +1599,34 @@ export const BreadboardCanvas: React.FC = () => {
             </select>
           </div>
 
+          {selectedRouteableGnd && (
+            <button
+              onClick={() =>
+                routeHoleToLowerGroundRail(
+                  selectedRouteableGnd.holeId,
+                  `${selectedRouteableGnd.compLabel} GND`
+                )
+              }
+              className="flex items-center gap-1 rounded-sharp bg-slate-900 px-2 py-1 text-white hover:bg-slate-800"
+              title={`Route ${selectedRouteableGnd.compLabel} ${selectedRouteableGnd.pinLabel} down to Lower GND Rail`}
+            >
+              <ArrowDownToLine className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Ground Pin</span>
+            </button>
+          )}
+
+          <button
+            onClick={toggleSplitRails}
+            className={`hidden items-center gap-1 rounded-sharp border px-2 py-1 font-mono text-[10.5px] transition-colors md:flex ${
+              splitRails
+                ? 'border-blue-500/60 bg-blue-600/15 text-blue-700 dark:text-blue-300'
+                : 'border-bench-border text-bench-muted hover:text-bench-ink'
+            }`}
+            title="Toggle Split Power Rails (electrically separates Cols 3–31 and Cols 33–61)"
+          >
+            {splitRails ? 'Rails: Split' : 'Rails: Full'}
+          </button>
+
           <button
             onClick={tidyLayout}
             disabled={components.length === 0}
@@ -1443,9 +1734,11 @@ export const BreadboardCanvas: React.FC = () => {
 
           <StaticBreadboardGrid
             isDark={isDark}
+            splitRails={splitRails}
             onHoleEnter={handleHoleEnter}
             onHoleLeave={handleHoleLeave}
             onHoleClick={handleHoleClickCb}
+            onHoleFocus={handleHoleFocus}
           />
 
           {/* Electrical strip continuity bar + connected node hole highlights */}
@@ -1455,24 +1748,35 @@ export const BreadboardCanvas: React.FC = () => {
               y1={hoveredStripLine.y1}
               x2={hoveredStripLine.x2}
               y2={hoveredStripLine.y2}
-              stroke="#14b8a6"
+              stroke={
+                hoverHighlights.isPositiveRail
+                  ? '#ef4444'
+                  : hoverHighlights.isGroundRail
+                    ? '#3b82f6'
+                    : '#14b8a6'
+              }
               strokeWidth={10}
               strokeLinecap="round"
-              opacity={0.18}
+              opacity={0.22}
               className="pointer-events-none"
             />
           )}
           {Array.from(highlightedHoles).map((hId) => {
             const { x, y } = holeToXY(hId);
+            const strokeCol = hoverHighlights.isPositiveRail
+              ? '#ef4444'
+              : hoverHighlights.isGroundRail
+                ? '#3b82f6'
+                : '#14b8a6';
             return (
               <circle
                 key={`hi-${hId}`}
                 cx={x}
                 cy={y}
                 r={5.8}
-                fill="#14b8a6"
+                fill={strokeCol}
                 fillOpacity={0.25}
-                stroke="#14b8a6"
+                stroke={strokeCol}
                 strokeWidth={1.3}
                 className="pointer-events-none"
               />
@@ -1503,10 +1807,17 @@ export const BreadboardCanvas: React.FC = () => {
             const dist = Math.hypot(dx, dy);
             const arch = Math.min(42, Math.max(12, dist * 0.16));
             const ctrl = w.controlPoints?.[0];
+            const downwardGnd = isDownwardGroundWire(w);
             const mx = (p1.x + p2.x) / 2 + (ctrl ? ctrl.x * 70 : 0);
-            const my = (p1.y + p2.y) / 2 - arch - (ctrl ? ctrl.y * 70 : 0);
+            const my = ctrl
+              ? (p1.y + p2.y) / 2 - arch - ctrl.y * 70
+              : downwardGnd
+                ? Math.max(p1.y, p2.y) + Math.min(26, Math.max(10, dist * 0.11))
+                : (p1.y + p2.y) / 2 - arch;
             const dPath = `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`;
             const isSel = selectedWireId === w.id;
+            const isHoverWire = hoverHighlights.wireIds.includes(w.id);
+            const isGndPath = hoverHighlights.groundWireIds.includes(w.id);
             const iWire = simulation.wireCurrents[w.id] ?? 0;
             const nFrom = conn.getNodeForHole(w.from);
             const vFrom = simulation.nodeVoltages[nFrom] ?? 0;
@@ -1570,8 +1881,15 @@ export const BreadboardCanvas: React.FC = () => {
                   strokeWidth={isSel ? 4.4 : 3.2}
                   strokeLinecap="round"
                 />
-                {isSel && (
-                  <path d={dPath} fill="none" stroke="#14b8a6" strokeWidth={6.5} strokeOpacity={0.35} strokeLinecap="round" />
+                {(isSel || isHoverWire || isGndPath) && (
+                  <path
+                    d={dPath}
+                    fill="none"
+                    stroke={isGndPath ? '#3b82f6' : isHoverWire ? '#f59e0b' : '#14b8a6'}
+                    strokeWidth={6.5}
+                    strokeOpacity={0.38}
+                    strokeLinecap="round"
+                  />
                 )}
                 {hasFlow && (
                   <path
@@ -1844,7 +2162,17 @@ export const BreadboardCanvas: React.FC = () => {
           </span>
         </div>
       </div>
-      <HoverTooltip target={tooltip.target} x={tooltip.x} y={tooltip.y} />
+      <HoverTooltip
+        target={pinnedTooltip ? pinnedTooltip.target : tooltip.target}
+        x={pinnedTooltip ? pinnedTooltip.x : tooltip.x}
+        y={pinnedTooltip ? pinnedTooltip.y : tooltip.y}
+        pinned={Boolean(pinnedTooltip)}
+        onDismiss={() => setPinnedTooltip(null)}
+        onRouteToLowerGnd={(holeId, label) => {
+          routeHoleToLowerGroundRail(holeId, label);
+          setPinnedTooltip(null);
+        }}
+      />
     </div>
   );
 };

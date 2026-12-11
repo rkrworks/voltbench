@@ -1276,9 +1276,10 @@ export function runCircuitSimulation(params: {
   dmm: DmmState;
   scope: OscilloscopeState;
   myrio: MyRioState;
+  splitRails?: boolean;
 }): SimulationResult {
-  const { components, wires, psu, fg, dmm, scope, myrio } = params;
-  const conn = buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY);
+  const { components, wires, psu, fg, dmm, scope, myrio, splitRails = false } = params;
+  const conn = buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY, [], splitRails);
   const diagnostics: SimulationDiagnostic[] = [];
 
   const useAmmeterShunt =

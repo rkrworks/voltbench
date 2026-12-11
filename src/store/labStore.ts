@@ -9,6 +9,8 @@ import {
   computeTidyLayout,
   findComponentOverlap,
   findNearestFreePlacement,
+  formatHoleLabel,
+  parseMainHoleId,
   remapWiresAndProbesForMovedComponent,
 } from '../engine/breadboard';
 import {
@@ -17,8 +19,14 @@ import {
   evaluateReplicateStep,
 } from '../engine/connectionGuide';
 import { generateExamSheetHtml } from '../engine/examSheet';
-import { validateWireConnection } from '../engine/gnd';
+import {
+  computeDownwardGroundControlPoints,
+  findBestLowerGroundRailHole,
+  GND_WIRE_COLOR,
+  validateWireConnection,
+} from '../engine/gnd';
 import { analyzeCircuitDiagnostics } from '../engine/diagnostics';
+import { TerminalInspectionData } from '../engine/terminalTooltip';
 import { decodeProjectFromToken, SharedProjectPayload } from '../engine/shareProject';
 import {
   ActiveFaultSession,
@@ -403,6 +411,8 @@ interface LabState {
   verification: VerificationReport | null;
   diagnostics: RichDiagnostic[];
   heatmapMode: HeatmapMode;
+  splitRails: boolean;
+  inspectedTerminal: TerminalInspectionData | null;
   focusedMode: boolean;
   cameraCommand: { type: 'fit' | 'focus' | 'top' | 'front' | 'side' | 'reset'; seq: number } | null;
 
@@ -487,6 +497,9 @@ interface LabState {
   toggleFavoriteComponent: (type: ComponentType) => void;
   setDraggedCatalogType: (t: ComponentType | null) => void;
   setHeatmapMode: (m: HeatmapMode) => void;
+  toggleSplitRails: () => void;
+  setInspectedTerminal: (t: TerminalInspectionData | null) => void;
+  routeHoleToLowerGroundRail: (holeId: HoleId, label?: string) => Wire | null;
   setFocusedMode: (v: boolean) => void;
   triggerCameraCommand: (type: 'fit' | 'focus' | 'top' | 'front' | 'side' | 'reset') => void;
   setCopilotHighlights: (compIds: string[], holes: HoleId[]) => void;
@@ -601,9 +614,11 @@ export const useLabStore = create<LabState>((set, get) => {
     fg: FunctionGeneratorState,
     dmm: DmmState,
     scope: OscilloscopeState,
-    myrio: MyRioState
+    myrio: MyRioState,
+    splitRailsOverride?: boolean
   ): SimulationResult => {
-    return runCircuitSimulation({ components, wires, psu, fg, dmm, scope, myrio });
+    const sr = splitRailsOverride ?? (typeof get === 'function' ? get()?.splitRails : false) ?? false;
+    return runCircuitSimulation({ components, wires, psu, fg, dmm, scope, myrio, splitRails: sr });
   };
 
   const checkReplicateProgress = (components: PlacedComponent[], wires: Wire[]) => {
@@ -791,6 +806,8 @@ export const useLabStore = create<LabState>((set, get) => {
       experimentId: INITIAL_EXP.id,
     }),
     heatmapMode: 'off',
+    splitRails: false,
+    inspectedTerminal: null,
     focusedMode: false,
     cameraCommand: null,
     selectedComponentIds: [],
@@ -1025,6 +1042,31 @@ export const useLabStore = create<LabState>((set, get) => {
         rightTab: id ? 'inspector' : s.rightTab,
       })),
     setHeatmapMode: (heatmapMode) => set({ heatmapMode }),
+    toggleSplitRails: () => {
+      const s = get();
+      const next = !s.splitRails;
+      const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio, next);
+      const diagnostics = computeDiagnostics(s.components, s.wires, s.psu, simulation);
+      set({ splitRails: next, inspectedTerminal: null, simulation, diagnostics });
+      s.pushToast(
+        'info',
+        next
+          ? 'Split Power Rails ON — Left (Cols 3–31) and Right (Cols 33–61) segments are now isolated.'
+          : 'Continuous Power Rails ON — Top/Bottom bus strips span full width.'
+      );
+    },
+    setInspectedTerminal: (inspectedTerminal) => set({ inspectedTerminal }),
+    routeHoleToLowerGroundRail: (holeId, label) => {
+      const s = get();
+      const main = parseMainHoleId(holeId);
+      const nearCol = main?.col ?? 25;
+      const targetRailHole = findBestLowerGroundRailHole(nearCol, s.components, s.wires);
+      const w = s.addWire(holeId, targetRailHole, GND_WIRE_COLOR, label ?? 'GND');
+      if (w) {
+        s.pushToast('success', `Routed ${formatHoleLabel(holeId)} down to Lower GND Rail (${formatHoleLabel(targetRailHole)}).`);
+      }
+      return w;
+    },
     setFocusedMode: (focusedMode) =>
       set((s) => ({
         focusedMode,
@@ -1456,12 +1498,14 @@ export const useLabStore = create<LabState>((set, get) => {
         s.pushToast('info', validation.colorNotice);
       }
       const past = pushHistory();
+      const downwardCtrl = computeDownwardGroundControlPoints(from, to);
       const newWire: Wire = {
         id: uid('w'),
         from,
         to,
         color: validation.enforcedColor,
         ...(label ? { label } : {}),
+        ...(downwardCtrl ? { controlPoints: downwardCtrl } : {}),
       };
       const wires = [...s.wires, newWire];
       const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);

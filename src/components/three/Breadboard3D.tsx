@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import * as THREE from 'three';
 import {
   AlertTriangle,
+  ArrowDownToLine,
   Copy,
   Focus,
   Grid,
@@ -21,6 +22,7 @@ import {
   findComponentOverlap,
   formatHoleLabel,
   getComponentFootprint,
+  getComponentPinHoles,
   makeMainHoleId,
   makeRailHoleId,
   parseMainHoleId,
@@ -30,8 +32,9 @@ import {
 } from '../../engine/breadboard';
 import { formatCurrent, formatVoltage } from '../../engine/colorCode';
 import { buildConnectionGuide } from '../../engine/connectionGuide';
-import { buildComponentExplanation, buildWireExplanation } from '../../engine/explanations';
-import { isGroundTerminalHole } from '../../engine/gnd';
+import { buildWireExplanation } from '../../engine/explanations';
+import { isDownwardGroundWire } from '../../engine/gnd';
+import { buildTerminalInspection } from '../../engine/terminalTooltip';
 import { ComponentType, HeatmapMode, HoleId, Quality3D, WireColor } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
 import { HoverTooltip, HoverTooltipTarget } from '../breadboard/HoverTooltip';
@@ -198,6 +201,8 @@ const Breadboard3D: React.FC = () => {
     pendingWireStart,
     dmm,
     scope,
+    psu,
+    fg,
     theme,
     quality3D,
     setQuality3D,
@@ -205,6 +210,9 @@ const Breadboard3D: React.FC = () => {
     setExploded3D,
     heatmapMode,
     setHeatmapMode,
+    splitRails,
+    toggleSplitRails,
+    routeHoleToLowerGroundRail,
     workMode,
     activeExperimentId,
     activeAltPreset,
@@ -255,6 +263,47 @@ const Breadboard3D: React.FC = () => {
     x: 0,
     y: 0,
   });
+  const [pinnedTooltip, setPinnedTooltip] = useState<{
+    target: HoverTooltipTarget;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [hoverHighlights, setHoverHighlights] = useState<{
+    pinHole: HoleId | null;
+    netHoles: HoleId[];
+    wireIds: string[];
+    groundWireIds: string[];
+    isPositiveRail?: boolean;
+    isGroundRail?: boolean;
+  }>({ pinHole: null, netHoles: [], wireIds: [], groundWireIds: [] });
+  const hoverTimerRef = useRef<number | null>(null);
+  const pendingHoverKeyRef = useRef<string>('');
+
+  const scheduleTooltip = useCallback(
+    (key: string, next: { target: HoverTooltipTarget; x: number; y: number }) => {
+      if (hoverTimerRef.current && pendingHoverKeyRef.current !== key) {
+        window.clearTimeout(hoverTimerRef.current);
+        hoverTimerRef.current = null;
+      }
+      if (!next.target) {
+        pendingHoverKeyRef.current = '';
+        setTooltip((prev) => (prev.target ? { ...prev, target: null } : prev));
+        return;
+      }
+      if (pendingHoverKeyRef.current === key && !hoverTimerRef.current) {
+        setTooltip(next);
+        return;
+      }
+      pendingHoverKeyRef.current = key;
+      if (!hoverTimerRef.current) {
+        hoverTimerRef.current = window.setTimeout(() => {
+          hoverTimerRef.current = null;
+          setTooltip(next);
+        }, 65);
+      }
+    },
+    []
+  );
 
   const [cam, setCam] = useState<CameraState>(DEFAULT_CAM);
   const camTargetRef = useRef<CameraState>(DEFAULT_CAM);
@@ -306,9 +355,37 @@ const Breadboard3D: React.FC = () => {
       window.matchMedia('(prefers-color-scheme: dark)').matches);
 
   const conn = useMemo(
-    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY),
-    [components, wires]
+    () => buildBreadboardConnectivity(components, wires, COMPONENT_LIBRARY, [], splitRails),
+    [components, wires, splitRails]
   );
+
+  // Check whether currently selected component has any pin ready for one-click downward GND routing
+  const selectedRouteableGnd = useMemo(() => {
+    if (!selectedComponentId) return null;
+    const comp = components.find((c) => c.id === selectedComponentId);
+    const def = comp ? COMPONENT_LIBRARY[comp.type] : undefined;
+    if (!comp || !def) return null;
+    const ph = getComponentPinHoles(comp, def);
+    for (const p of def.pins) {
+      const h = ph[p.id];
+      if (!h) continue;
+      const info = buildTerminalInspection({
+        holeId: h,
+        compPin: { comp, pinId: p.id },
+        components,
+        wires,
+        sim: simulation,
+        psu,
+        fg,
+        conn,
+        splitRails,
+      });
+      if (info.canRouteToLowerGnd) {
+        return { holeId: h, compLabel: comp.label, pinLabel: info.terminalName };
+      }
+    }
+    return null;
+  }, [selectedComponentId, components, wires, simulation, psu, fg, conn, splitRails]);
 
   const replicateTargetHoles = useMemo<HoleId[]>(() => {
     if (workMode !== 'replicate') return [];
@@ -505,25 +582,37 @@ const Breadboard3D: React.FC = () => {
     trench.receiveShadow = quality3D !== 'low';
     scene.add(trench);
 
-    // Power Rail Stripes (+V Red, GND Black)
+    // Power Rail Stripes (+V Red, GND Blue-Black) + optional Split-Rail Center Break Markers
     const addStripe = (z: number, color: number) => {
-      const m = new THREE.Mesh(
-        cache.getGeo(`stripe-${z}`, () => new THREE.BoxGeometry(boardW - 1.0, 0.02, 0.06)),
-        cache.getMat(`stripe-mat-${color}`, { color, roughness: 0.5 })
-      );
-      m.position.set(0, 0.255, z);
-      scene.add(m);
+      if (!splitRails) {
+        const m = new THREE.Mesh(
+          cache.getGeo(`stripe-${z}`, () => new THREE.BoxGeometry(boardW - 1.0, 0.02, 0.06)),
+          cache.getMat(`stripe-mat-${color}`, { color, roughness: 0.5 })
+        );
+        m.position.set(0, 0.255, z);
+        scene.add(m);
+      } else {
+        const halfW = (boardW - 1.7) / 2;
+        for (const sign of [-1, 1]) {
+          const m = new THREE.Mesh(
+            cache.getGeo(`stripe-split-${z}-${sign}`, () => new THREE.BoxGeometry(halfW, 0.02, 0.06)),
+            cache.getMat(`stripe-mat-${color}`, { color, roughness: 0.5 })
+          );
+          m.position.set(sign * (halfW / 2 + 0.22), 0.255, z);
+          scene.add(m);
+        }
+      }
     };
     addStripe(-2.35, 0xef4444);
-    addStripe(-1.68, 0x090d16);
+    addStripe(-1.68, 0x1d4ed8);
     addStripe(1.68, 0xef4444);
-    addStripe(2.35, 0x090d16);
+    addStripe(2.35, 0x1d4ed8);
 
-    const topGndLbl = cache.getLabelSprite('GND', '#090d16', '#f8fafc', 0.45, 0.18);
-    topGndLbl.position.set(-boardW / 2 + 0.5, 0.35, -1.85);
+    const topGndLbl = cache.getLabelSprite('− GND', '#0f172a', '#93c5fd', 0.52, 0.19);
+    topGndLbl.position.set(-boardW / 2 + 0.55, 0.35, -1.85);
     scene.add(topGndLbl);
-    const botGndLbl = cache.getLabelSprite('GND', '#090d16', '#f8fafc', 0.45, 0.18);
-    botGndLbl.position.set(-boardW / 2 + 0.5, 0.35, 2.15);
+    const botGndLbl = cache.getLabelSprite('⏚ GND', '#0f172a', '#93c5fd', 0.54, 0.2);
+    botGndLbl.position.set(-boardW / 2 + 0.55, 0.35, 2.15);
     scene.add(botGndLbl);
 
     // Instanced 830 Holes
@@ -670,7 +759,7 @@ const Breadboard3D: React.FC = () => {
       deskMatMtl.dispose();
       silkMat.dispose();
     };
-  }, [isDark, quality3D, cancelComponentDrag, cancelWireRouteDrag, setQuality3D, pushToast]);
+  }, [isDark, quality3D, splitRails, cancelComponentDrag, cancelWireRouteDrag, setQuality3D, pushToast]);
 
   // 2. Incremental Component Group Rebuild (never rebuilds wires unnecessarily)
   useEffect(() => {
@@ -737,10 +826,17 @@ const Breadboard3D: React.FC = () => {
       const dist = p1.distanceTo(p2);
       const ctrl = w.controlPoints?.[0];
       const mid = new THREE.Vector3().addVectors(p1, p2).multiplyScalar(0.5);
-      mid.y = Math.max(0.42, 0.56 + Math.min(1.4, dist * 0.22) + (exploded3D ? 0.35 : 0) + (ctrl?.y ?? 0));
+      const downwardGnd = isDownwardGroundWire(w);
       if (ctrl) {
+        mid.y = Math.max(0.4, 0.56 + Math.min(1.4, dist * 0.22) + (exploded3D ? 0.35 : 0) + ctrl.y);
         mid.x += ctrl.x;
         mid.z += ctrl.z ?? 0;
+      } else if (downwardGnd) {
+        // Visually route ground wires low and downward toward the lower ground rail
+        mid.y = Math.max(0.4, 0.44 + Math.min(0.65, dist * 0.12) + (exploded3D ? 0.35 : 0));
+        mid.z = Math.max(mid.z, 0.9) + 0.22;
+      } else {
+        mid.y = Math.max(0.42, 0.56 + Math.min(1.4, dist * 0.22) + (exploded3D ? 0.35 : 0));
       }
 
       const curve = new THREE.QuadraticBezierCurve3(p1, mid, p2);
@@ -749,15 +845,34 @@ const Breadboard3D: React.FC = () => {
       const iWire = simulation.wireCurrents[w.id] ?? 0;
       const heatColor = getHeatmapColorHex(heatmapMode, vFrom, iWire, 0, nodeFrom, w.color);
       const isSel = selectedWireId === w.id;
+      const isHoverWire = hoverHighlights.wireIds.includes(w.id);
+      const isGndPathWire = hoverHighlights.groundWireIds.includes(w.id);
 
-      const tubeGeo = new THREE.TubeGeometry(curve, tubularSegs, isSel ? 0.048 : 0.039, radialSegs, false);
-      const tubeMat = cache.getMat(`wire-${heatColor}-${isSel ? 'sel' : 'n'}`, {
-        color: heatColor,
-        roughness: 0.38,
-        metalness: 0.08,
-        emissive: isSel ? 0x14b8a6 : heatmapMode !== 'off' ? heatColor : 0x000000,
-        emissiveIntensity: isSel ? 0.45 : heatmapMode !== 'off' ? 0.35 : 0,
-      });
+      const tubeGeo = new THREE.TubeGeometry(
+        curve,
+        tubularSegs,
+        isSel || isHoverWire ? 0.052 : 0.039,
+        radialSegs,
+        false
+      );
+      const tubeMat = cache.getMat(
+        `wire-${heatColor}-${isSel ? 'sel' : isGndPathWire ? 'gndhi' : isHoverWire ? 'hi' : 'n'}`,
+        {
+          color: heatColor,
+          roughness: 0.38,
+          metalness: 0.08,
+          emissive: isSel
+            ? 0x14b8a6
+            : isGndPathWire
+              ? 0x3b82f6
+              : isHoverWire
+                ? 0x2dd4bf
+                : heatmapMode !== 'off'
+                  ? heatColor
+                  : 0x000000,
+          emissiveIntensity: isSel ? 0.48 : isGndPathWire || isHoverWire ? 0.55 : heatmapMode !== 'off' ? 0.35 : 0,
+        }
+      );
       const tube = new THREE.Mesh(tubeGeo, tubeMat);
       tube.userData = { wireId: w.id, disposableGeo: true };
       if (quality3D !== 'low') tube.castShadow = true;
@@ -787,6 +902,8 @@ const Breadboard3D: React.FC = () => {
     quality3D,
     exploded3D,
     conn,
+    hoverHighlights.wireIds,
+    hoverHighlights.groundWireIds,
     simulation.nodeVoltages,
     simulation.wireCurrents,
   ]);
@@ -844,17 +961,41 @@ const Breadboard3D: React.FC = () => {
     }
     sceneObjectsRef.current.ringMeshes = ringMeshes;
 
-    // Highlight hovered strip/net holes when in Wire/Probe tool or hovering hole
-    if (hoveredHole3D) {
-      const allKnown = Object.keys(conn.holeToNode);
-      const netHoles = conn.getConnectedHoles(hoveredHole3D, allKnown).slice(0, 35);
+    // Highlight hovered individual pin + breadboard hole strip + connected net / rail segment
+    if (hoverHighlights.pinHole) {
+      const pPin = holeToWorld3D(hoverHighlights.pinHole);
+      const pinRing = new THREE.Mesh(
+        cache.getGeo('pin-hi-ring', () => new THREE.RingGeometry(0.08, 0.14, 18)),
+        cache.getMat('pin-hi-mat', {
+          color: hoverHighlights.isGroundRail ? 0x60a5fa : hoverHighlights.isPositiveRail ? 0xf87171 : 0xf59e0b,
+          emissive: hoverHighlights.isGroundRail ? 0x3b82f6 : hoverHighlights.isPositiveRail ? 0xef4444 : 0xf59e0b,
+          emissiveIntensity: 0.9,
+        })
+      );
+      pinRing.rotation.x = -Math.PI / 2;
+      pinRing.position.set(pPin.x, 0.278, pPin.z);
+      overlayGroup.add(pinRing);
+    }
+
+    const activeNetHoles =
+      hoverHighlights.netHoles.length > 0
+        ? hoverHighlights.netHoles
+        : hoveredHole3D
+          ? conn.getConnectedHoles(hoveredHole3D, Object.keys(conn.holeToNode)).slice(0, 50)
+          : [];
+    if (activeNetHoles.length > 0) {
+      const ringCol = hoverHighlights.isPositiveRail
+        ? 0xef4444
+        : hoverHighlights.isGroundRail
+          ? 0x3b82f6
+          : 0x2dd4bf;
       const hiGeo = cache.getGeo('hi-ring', () => new THREE.RingGeometry(0.06, 0.1, 14));
-      const hiMat = cache.getMat('hi-ring-mat', {
-        color: 0x2dd4bf,
-        emissive: 0x14b8a6,
-        emissiveIntensity: 0.7,
+      const hiMat = cache.getMat(`hi-ring-mat-${ringCol}`, {
+        color: ringCol,
+        emissive: ringCol,
+        emissiveIntensity: 0.68,
       });
-      for (const h of netHoles) {
+      for (const h of activeNetHoles) {
         const p = holeToWorld3D(h);
         const r = new THREE.Mesh(hiGeo, hiMat);
         r.rotation.x = -Math.PI / 2;
@@ -976,6 +1117,7 @@ const Breadboard3D: React.FC = () => {
     wireColor,
     selectedWireId,
     wires,
+    hoverHighlights,
   ]);
 
   const computeBoardRay = (clientX: number, clientY: number) => {
@@ -1241,12 +1383,20 @@ const Breadboard3D: React.FC = () => {
           return;
         }
 
-        // Hover raycasting for Hole Highlight + Dynamic Tooltip
+        // Smart terminal / pin / wire / rail hover raycasting (active even while drawing/dragging wires)
         if (rayInfo?.planeHit) {
           const hitPt = rayInfo.planeHit;
           const nearHole = worldXZToNearestAnyHole(hitPt.x, hitPt.z);
           setHoveredPoint3D(hitPt);
           setHoveredHole3D(nearHole);
+
+          if (wireHandleDragRef.current) {
+            const hd = wireHandleDragRef.current;
+            if (hd.end === 'mid') {
+              scheduleTooltip('', { target: null, x: e.clientX, y: e.clientY });
+              return;
+            }
+          }
 
           if (!hideFaultDetails && sceneObjectsRef.current.compGroup && sceneObjectsRef.current.wireGroup) {
             const cHits = rayInfo.raycaster.intersectObjects(sceneObjectsRef.current.compGroup.children, true);
@@ -1264,32 +1414,102 @@ const Breadboard3D: React.FC = () => {
             }
             if (hCompId) {
               const comp = components.find((c) => c.id === hCompId);
-              const data = comp ? buildComponentExplanation(comp, components, wires, simulation) : null;
-              if (data) {
-                setTooltip({ target: { kind: 'component', data }, x: e.clientX, y: e.clientY });
-                return;
+              const def = comp ? COMPONENT_LIBRARY[comp.type] : undefined;
+              if (comp && def) {
+                const pinHoles = getComponentPinHoles(comp, def);
+                let bestPinId = def.pins[0]?.id;
+                let bestPinHole = bestPinId ? pinHoles[bestPinId] : nearHole;
+                let bestDist = Infinity;
+                for (const pin of def.pins) {
+                  const pHole = pinHoles[pin.id];
+                  if (!pHole) continue;
+                  const pWorld = holeToWorld3D(pHole);
+                  const d = Math.hypot(hitPt.x - pWorld.x, hitPt.z - pWorld.z);
+                  if (d < bestDist) {
+                    bestDist = d;
+                    bestPinId = pin.id;
+                    bestPinHole = pHole;
+                  }
+                }
+                if (bestPinId && bestPinHole) {
+                  const termData = buildTerminalInspection({
+                    holeId: bestPinHole,
+                    compPin: { comp, pinId: bestPinId },
+                    components,
+                    wires,
+                    sim: simulation,
+                    psu,
+                    fg,
+                    conn,
+                    splitRails,
+                  });
+                  setHoverHighlights({
+                    pinHole: bestPinHole,
+                    netHoles: termData.highlightHoles,
+                    wireIds: termData.connectedWireIds,
+                    groundWireIds: termData.groundPathWireIds,
+                    isPositiveRail: termData.polarity === 'positive',
+                    isGroundRail: termData.polarity === 'ground',
+                  });
+                  scheduleTooltip(`pin:${comp.id}:${bestPinId}`, {
+                    target: { kind: 'terminal', data: termData },
+                    x: e.clientX,
+                    y: e.clientY,
+                  });
+                  return;
+                }
               }
             }
+
             const wHits = rayInfo.raycaster.intersectObjects(sceneObjectsRef.current.wireGroup.children, true);
             const hWireId = wHits.find((h) => h.object.userData?.wireId)?.object.userData.wireId as string | undefined;
             if (hWireId) {
               const wObj = wires.find((w) => w.id === hWireId);
               if (wObj) {
                 const data = buildWireExplanation(wObj, components, wires, simulation, conn);
-                setTooltip({ target: { kind: 'wire', data }, x: e.clientX, y: e.clientY });
+                setHoverHighlights({
+                  pinHole: wObj.from,
+                  netHoles: [wObj.from, wObj.to],
+                  wireIds: [wObj.id],
+                  groundWireIds: isDownwardGroundWire(wObj) ? [wObj.id] : [],
+                });
+                scheduleTooltip(`wire:${wObj.id}`, {
+                  target: { kind: 'wire', data },
+                  x: e.clientX,
+                  y: e.clientY,
+                });
                 return;
               }
             }
-            if (isGroundTerminalHole(nearHole, components, wires)) {
-              setTooltip({
-                target: { kind: 'gnd_hole', hole: nearHole, label: 'GND Reference (0 V)' },
-                x: e.clientX,
-                y: e.clientY,
-              });
-              return;
-            }
+
+            // Show full smart tooltip for EVERY power rail segment or breadboard terminal hole
+            const holeInfo = buildTerminalInspection({
+              holeId: nearHole,
+              components,
+              wires,
+              sim: simulation,
+              psu,
+              fg,
+              conn,
+              splitRails,
+            });
+            setHoverHighlights({
+              pinHole: nearHole,
+              netHoles: holeInfo.highlightHoles,
+              wireIds: holeInfo.connectedWireIds,
+              groundWireIds: holeInfo.groundPathWireIds,
+              isPositiveRail: holeInfo.railInfo ? holeInfo.polarity === 'positive' : false,
+              isGroundRail: holeInfo.railInfo ? holeInfo.polarity === 'ground' || holeInfo.polarity === 'negative' : false,
+            });
+            scheduleTooltip(`hole:${nearHole}`, {
+              target: { kind: 'terminal', data: holeInfo },
+              x: e.clientX,
+              y: e.clientY,
+            });
+            return;
           }
-          setTooltip((prev) => (prev.target ? { ...prev, target: null } : prev));
+          setHoverHighlights({ pinHole: nearHole, netHoles: [], wireIds: [], groundWireIds: [] });
+          scheduleTooltip('', { target: null, x: e.clientX, y: e.clientY });
         }
       }}
       onPointerUp={(e) => {
@@ -1310,14 +1530,32 @@ const Breadboard3D: React.FC = () => {
           compDragRef.current = null;
           setDragging3DStatus('idle');
         }
-        // Quick click on empty background deselects
+        // Quick tap/click: support touch inspection on pins/holes or deselect on desktop background click
         if (
-          camDragRef.current.active &&
           pointerDownPosRef.current &&
-          Math.hypot(e.clientX - pointerDownPosRef.current.x, e.clientY - pointerDownPosRef.current.y) < 4
+          Math.hypot(e.clientX - pointerDownPosRef.current.x, e.clientY - pointerDownPosRef.current.y) < 5
         ) {
-          selectComponent(null);
-          selectWire(null);
+          if (e.pointerType === 'touch' && !hideFaultDetails) {
+            const rayInfo = computeBoardRay(e.clientX, e.clientY);
+            if (rayInfo?.planeHit) {
+              const hole = worldXZToNearestAnyHole(rayInfo.planeHit.x, rayInfo.planeHit.z);
+              const tData = buildTerminalInspection({
+                holeId: hole,
+                components,
+                wires,
+                sim: simulation,
+                psu,
+                fg,
+                conn,
+                splitRails,
+              });
+              setPinnedTooltip({ target: { kind: 'terminal', data: tData }, x: e.clientX, y: e.clientY });
+            }
+          } else if (camDragRef.current.active) {
+            selectComponent(null);
+            selectWire(null);
+            setPinnedTooltip(null);
+          }
         }
         camDragRef.current.active = false;
         pointerDownPosRef.current = null;
@@ -1342,8 +1580,14 @@ const Breadboard3D: React.FC = () => {
         camDragRef.current.active = false;
       }}
       onPointerLeave={() => {
+        if (hoverTimerRef.current) {
+          window.clearTimeout(hoverTimerRef.current);
+          hoverTimerRef.current = null;
+        }
+        pendingHoverKeyRef.current = '';
         setHoveredHole3D(null);
         setHoveredPoint3D(null);
+        setHoverHighlights({ pinHole: null, netHoles: [], wireIds: [], groundWireIds: [] });
         setTooltip((prev) => ({ ...prev, target: null }));
       }}
       onWheel={(e) => {
@@ -1455,6 +1699,23 @@ const Breadboard3D: React.FC = () => {
           </button>
         )}
 
+        {selectedRouteableGnd && (
+          <button
+            type="button"
+            onClick={() =>
+              routeHoleToLowerGroundRail(
+                selectedRouteableGnd.holeId,
+                `${selectedRouteableGnd.compLabel} GND`
+              )
+            }
+            className="flex items-center gap-1 rounded-sharp bg-slate-900 px-2 py-0.5 font-medium text-white hover:bg-slate-800"
+            title={`Route ${selectedRouteableGnd.compLabel} ${selectedRouteableGnd.pinLabel} down to Lower GND Rail`}
+          >
+            <ArrowDownToLine className="h-3 w-3" />
+            <span className="hidden sm:inline">Ground Pin</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={tidyLayout}
@@ -1502,6 +1763,19 @@ const Breadboard3D: React.FC = () => {
             </button>
           ))}
         </div>
+
+        <button
+          type="button"
+          onClick={toggleSplitRails}
+          className={`rounded-sharp border px-2 py-0.5 font-mono text-[10px] font-semibold transition-colors ${
+            splitRails
+              ? 'border-blue-500/60 bg-blue-600/15 text-blue-700 dark:text-blue-300'
+              : 'border-bench-border bg-bench-panel text-bench-muted hover:text-bench-ink'
+          }`}
+          title="Toggle Split Power Rails (electrically separates Cols 3–31 and Cols 33–61)"
+        >
+          {splitRails ? 'Rails: Split' : 'Rails: Full'}
+        </button>
 
         <button
           type="button"
@@ -1595,7 +1869,17 @@ const Breadboard3D: React.FC = () => {
         )}
       </div>
 
-      <HoverTooltip target={tooltip.target} x={tooltip.x} y={tooltip.y} />
+      <HoverTooltip
+        target={pinnedTooltip ? pinnedTooltip.target : tooltip.target}
+        x={pinnedTooltip ? pinnedTooltip.x : tooltip.x}
+        y={pinnedTooltip ? pinnedTooltip.y : tooltip.y}
+        pinned={Boolean(pinnedTooltip)}
+        onDismiss={() => setPinnedTooltip(null)}
+        onRouteToLowerGnd={(holeId, label) => {
+          routeHoleToLowerGroundRail(holeId, label);
+          setPinnedTooltip(null);
+        }}
+      />
     </div>
   );
 };
