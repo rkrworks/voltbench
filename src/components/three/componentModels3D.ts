@@ -19,8 +19,8 @@ export class ModelAssetCache {
 
   constructor(quality: Quality3D) {
     this.quality = quality;
-    this.segs = quality === 'low' ? 8 : quality === 'standard' ? 16 : 28;
-    this.boardNormalMap = quality === 'high' ? this.createMicroGrainNormalMap() : null;
+    this.segs = quality === 'low' ? 8 : quality === 'balanced' ? 16 : quality === 'high' ? 24 : 32;
+    this.boardNormalMap = quality === 'high' || quality === 'ultra' ? this.createMicroGrainNormalMap() : null;
   }
 
   private createMicroGrainNormalMap(): THREE.CanvasTexture {
@@ -150,13 +150,13 @@ export class ModelAssetCache {
 }
 
 export function detectDefaultQuality3D(): Quality3D {
-  if (typeof window === 'undefined') return 'standard';
+  if (typeof window === 'undefined') return 'balanced';
   const cores = navigator.hardwareConcurrency ?? 4;
   const mem = (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 4;
   const isSmallScreen = window.innerWidth < 768;
   if (isSmallScreen || cores <= 2 || mem <= 2) return 'low';
-  if (cores >= 8 && mem >= 8 && window.devicePixelRatio >= 1.5) return 'standard';
-  return 'standard';
+  if (cores >= 10 && mem >= 16 && window.devicePixelRatio >= 2) return 'high';
+  return 'balanced';
 }
 
 function makeTo92Geo(cache: ModelAssetCache): THREE.BufferGeometry {

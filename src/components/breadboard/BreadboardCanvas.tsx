@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Copy,
   Download,
+  Layers,
   LayoutGrid,
   Maximize2,
   MousePointer2,
@@ -38,7 +40,7 @@ import {
 import { buildConnectionGuide } from '../../engine/connectionGuide';
 import { buildComponentExplanation, buildWireExplanation } from '../../engine/explanations';
 import { getGroundPinHoles, isGroundTerminalHole } from '../../engine/gnd';
-import { HoleId, PlacedComponent, WireColor } from '../../engine/types';
+import { HeatmapMode, HoleId, PlacedComponent, WireColor } from '../../engine/types';
 import { useLabStore } from '../../store/labStore';
 import { HoverTooltip, HoverTooltipTarget } from './HoverTooltip';
 
@@ -101,6 +103,65 @@ function xyToNearestMainHole(x: number, y: number): { col: number; row: number }
     row = Math.max(5, Math.min(9, 5 + Math.round((y - MAIN_BOT_Y) / PITCH)));
   }
   return { col, row };
+}
+
+function xyToNearestAnyHole(x: number, y: number): HoleId {
+  if (y < MAIN_TOP_Y - 12 || y > MAIN_BOT_Y + 4 * PITCH + 12) {
+    const railCandidates: { rail: 'top+' | 'top-' | 'bot+' | 'bot-'; y: number }[] = [
+      { rail: 'top+', y: RAIL_TOP_POS_Y },
+      { rail: 'top-', y: RAIL_TOP_NEG_Y },
+      { rail: 'bot+', y: RAIL_BOT_POS_Y },
+      { rail: 'bot-', y: RAIL_BOT_NEG_Y },
+    ];
+    let bestRail = railCandidates[0].rail;
+    let bestDy = Infinity;
+    for (const rc of railCandidates) {
+      const dy = Math.abs(y - rc.y);
+      if (dy < bestDy) {
+        bestDy = dy;
+        bestRail = rc.rail;
+      }
+    }
+    const rawCol = Math.round((x - BOARD_PAD_X) / PITCH) + 1;
+    let bestCol = RAIL_COLS[0];
+    let bestDx = Infinity;
+    for (const c of RAIL_COLS) {
+      const dx = Math.abs(c - rawCol);
+      if (dx < bestDx) {
+        bestDx = dx;
+        bestCol = c;
+      }
+    }
+    return makeRailHoleId(bestRail, bestCol);
+  }
+  const { col, row } = xyToNearestMainHole(x, y);
+  return makeMainHoleId(col, row);
+}
+
+function get2DHeatmapStroke(
+  mode: HeatmapMode,
+  v: number,
+  current: number,
+  netNode: number,
+  fallback: string
+): string {
+  if (mode === 'off') return fallback;
+  if (mode === 'voltage') {
+    if (Math.abs(v) < 0.05) return '#475569';
+    if (v > 0) return v > 7 ? '#ef4444' : v > 3 ? '#f59e0b' : '#22c55e';
+    return '#3b82f6';
+  }
+  if (mode === 'current') {
+    const a = Math.abs(current);
+    if (a < 1e-4) return '#475569';
+    return a > 0.015 ? '#ef4444' : '#f59e0b';
+  }
+  if (mode === 'connectivity') {
+    if (netNode === 0) return '#0f172a';
+    const hues = ['#0d9488', '#2563eb', '#d97706', '#9333ea', '#16a34a', '#dc2626', '#0891b2'];
+    return hues[netNode % hues.length];
+  }
+  return fallback;
 }
 
 interface StaticGridProps {
@@ -280,6 +341,8 @@ export const BreadboardCanvas: React.FC = () => {
     hoveredHole,
     currentFlowMode,
     setCurrentFlowMode,
+    heatmapMode,
+    setHeatmapMode,
     workMode,
     activeExperimentId,
     activeAltPreset,
@@ -290,6 +353,7 @@ export const BreadboardCanvas: React.FC = () => {
     simulation,
     theme,
     activeFaultSession,
+    copilotHighlightHoles,
     setActiveTool,
     setWireColor,
     setHoveredHole,
@@ -297,6 +361,7 @@ export const BreadboardCanvas: React.FC = () => {
     selectComponent,
     selectWire,
     addComponent,
+    duplicateComponent,
     beginComponentDrag,
     moveComponent,
     commitComponentDrag,
@@ -306,6 +371,11 @@ export const BreadboardCanvas: React.FC = () => {
     removeComponent,
     handleHoleClick,
     cancelWire,
+    moveWireEndpoint,
+    beginWireRouteDrag,
+    updateWireRoute,
+    commitWireRouteDrag,
+    cancelWireRouteDrag,
     removeWire,
     updateComponentProps,
     pushToast,
@@ -316,6 +386,15 @@ export const BreadboardCanvas: React.FC = () => {
   const [isPanning, setIsPanning] = useState(false);
   const panStart = useRef({ x: 0, y: 0, panX: 0, panY: 0 });
   const [draggingCompId, setDraggingCompId] = useState<string | null>(null);
+  const wireDrag2DRef = useRef<{
+    wireId: string;
+    end: 'from' | 'to' | 'mid';
+    startX: number;
+    startY: number;
+    baseCtrlX: number;
+    baseCtrlY: number;
+    previewHole: HoleId | null;
+  } | null>(null);
   const dragMetaRef = useRef<{
     compId: string;
     grabOffsetX: number;
@@ -527,6 +606,22 @@ export const BreadboardCanvas: React.FC = () => {
         unsnapped,
         valid,
       });
+    } else if (wireDrag2DRef.current) {
+      const wd = wireDrag2DRef.current;
+      const coords = clientToSvgCoords(e.clientX, e.clientY);
+      if (wd.end === 'mid') {
+        const dx = (coords.x - wd.startX) / 70;
+        const dy = -(coords.y - wd.startY) / 70;
+        updateWireRoute(
+          wd.wireId,
+          [{ x: Number((wd.baseCtrlX + dx).toFixed(3)), y: Number((wd.baseCtrlY + dy).toFixed(3)), z: 0 }],
+          true
+        );
+      } else {
+        const hole = xyToNearestAnyHole(coords.x, coords.y);
+        wd.previewHole = hole;
+        setHoveredHole(hole);
+      }
     }
   };
 
@@ -539,6 +634,18 @@ export const BreadboardCanvas: React.FC = () => {
       }
     }
     setIsPanning(false);
+
+    if (wireDrag2DRef.current) {
+      const wd = wireDrag2DRef.current;
+      if (e.type === 'pointercancel') {
+        cancelWireRouteDrag();
+      } else if (wd.end === 'mid') {
+        commitWireRouteDrag();
+      } else if (wd.previewHole) {
+        moveWireEndpoint(wd.wireId, wd.end, wd.previewHole);
+      }
+      wireDrag2DRef.current = null;
+    }
 
     if (draggingCompId && dragMetaRef.current) {
       const meta = dragMetaRef.current;
@@ -1144,6 +1251,14 @@ export const BreadboardCanvas: React.FC = () => {
                 <span className="hidden sm:inline">Rotate</span>
               </button>
               <button
+                onClick={() => duplicateComponent(selectedComponentId)}
+                className="flex items-center gap-1 rounded-sharp border border-bench-border px-2 py-1 text-bench-ink hover:bg-bench-elevated"
+                title="Duplicate Selected"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span className="hidden md:inline">Dup</span>
+              </button>
+              <button
                 onClick={() => removeComponent(selectedComponentId)}
                 className="flex items-center gap-1 rounded-sharp border border-bench-danger/40 px-2 py-1 text-bench-danger hover:bg-bench-danger/10"
                 title="Delete Component (Del)"
@@ -1204,6 +1319,22 @@ export const BreadboardCanvas: React.FC = () => {
             <Zap className="h-3.5 w-3.5" />
             <span className="hidden sm:inline">Voltages</span>
           </button>
+
+          <div className="hidden items-center gap-1 rounded-sharp border border-bench-border px-1.5 py-0.5 lg:flex">
+            <Layers className="h-3.5 w-3.5 text-bench-accent" />
+            <select
+              aria-label="2D Live Electrical Heatmap"
+              value={heatmapMode}
+              onChange={(e) => setHeatmapMode(e.target.value as HeatmapMode)}
+              className="bg-transparent font-mono text-[10px] text-bench-ink focus:outline-none"
+            >
+              <option value="off">Heatmap: Off</option>
+              <option value="voltage">Voltage Map</option>
+              <option value="current">Current Map</option>
+              <option value="power">Power Map</option>
+              <option value="connectivity">Connectivity Map</option>
+            </select>
+          </div>
 
           <button
             onClick={tidyLayout}
@@ -1371,18 +1502,26 @@ export const BreadboardCanvas: React.FC = () => {
             const dy = p2.y - p1.y;
             const dist = Math.hypot(dx, dy);
             const arch = Math.min(42, Math.max(12, dist * 0.16));
-            const mx = (p1.x + p2.x) / 2;
-            const my = (p1.y + p2.y) / 2 - arch;
+            const ctrl = w.controlPoints?.[0];
+            const mx = (p1.x + p2.x) / 2 + (ctrl ? ctrl.x * 70 : 0);
+            const my = (p1.y + p2.y) / 2 - arch - (ctrl ? ctrl.y * 70 : 0);
             const dPath = `M ${p1.x} ${p1.y} Q ${mx} ${my} ${p2.x} ${p2.y}`;
             const isSel = selectedWireId === w.id;
             const iWire = simulation.wireCurrents[w.id] ?? 0;
+            const nFrom = conn.getNodeForHole(w.from);
+            const vFrom = simulation.nodeVoltages[nFrom] ?? 0;
+            const effectiveColor = get2DHeatmapStroke(heatmapMode, vFrom, iWire, nFrom, w.color);
             const hasFlow = currentFlowMode !== 'off' && Math.abs(iWire) > 1e-5;
             const flowClass =
               (iWire >= 0 && currentFlowMode === 'conventional') ||
               (iWire < 0 && currentFlowMode === 'electron')
                 ? 'animate-current-fwd'
                 : 'animate-current-rev';
-            const needsContrastCasing = w.color === '#e2e8f0' || (!isDark && w.color === '#eab308');
+            const needsContrastCasing = effectiveColor === '#e2e8f0' || (!isDark && effectiveColor === '#eab308');
+
+            // Curve midpoint t = 0.5 for Quadratic Bezier
+            const handleMidX = 0.25 * p1.x + 0.5 * mx + 0.25 * p2.x;
+            const handleMidY = 0.25 * p1.y + 0.5 * my + 0.25 * p2.y;
 
             return (
               <g
@@ -1427,7 +1566,7 @@ export const BreadboardCanvas: React.FC = () => {
                 <path
                   d={dPath}
                   fill="none"
-                  stroke={w.color}
+                  stroke={effectiveColor}
                   strokeWidth={isSel ? 4.4 : 3.2}
                   strokeLinecap="round"
                 />
@@ -1445,8 +1584,94 @@ export const BreadboardCanvas: React.FC = () => {
                     className={flowClass}
                   />
                 )}
-                <circle cx={p1.x} cy={p1.y} r={3} fill={w.color} stroke="#0f172a" strokeWidth={0.8} />
-                <circle cx={p2.x} cy={p2.y} r={3} fill={w.color} stroke="#0f172a" strokeWidth={0.8} />
+                <circle cx={p1.x} cy={p1.y} r={3} fill={effectiveColor} stroke="#0f172a" strokeWidth={0.8} />
+                <circle cx={p2.x} cy={p2.y} r={3} fill={effectiveColor} stroke="#0f172a" strokeWidth={0.8} />
+                {w.label && (
+                  <text
+                    x={handleMidX}
+                    y={handleMidY - 6}
+                    textAnchor="middle"
+                    fontSize={8}
+                    fontWeight={600}
+                    fill={isDark ? '#f8fafc' : '#0f172a'}
+                    fontFamily="JetBrains Mono, monospace"
+                    className="pointer-events-none select-none"
+                  >
+                    {w.label}
+                  </text>
+                )}
+                {isSel && (
+                  <>
+                    <circle
+                      cx={p1.x}
+                      cy={p1.y}
+                      r={5.5}
+                      fill="#f97316"
+                      stroke="#ffffff"
+                      strokeWidth={1.2}
+                      className="cursor-move"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        svgRef.current?.setPointerCapture?.(e.pointerId);
+                        wireDrag2DRef.current = {
+                          wireId: w.id,
+                          end: 'from',
+                          startX: 0,
+                          startY: 0,
+                          baseCtrlX: 0,
+                          baseCtrlY: 0,
+                          previewHole: w.from,
+                        };
+                      }}
+                    />
+                    <circle
+                      cx={p2.x}
+                      cy={p2.y}
+                      r={5.5}
+                      fill="#f97316"
+                      stroke="#ffffff"
+                      strokeWidth={1.2}
+                      className="cursor-move"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        svgRef.current?.setPointerCapture?.(e.pointerId);
+                        wireDrag2DRef.current = {
+                          wireId: w.id,
+                          end: 'to',
+                          startX: 0,
+                          startY: 0,
+                          baseCtrlX: 0,
+                          baseCtrlY: 0,
+                          previewHole: w.to,
+                        };
+                      }}
+                    />
+                    <circle
+                      cx={handleMidX}
+                      cy={handleMidY}
+                      r={5.5}
+                      fill="#14b8a6"
+                      stroke="#ffffff"
+                      strokeWidth={1.2}
+                      className="cursor-move"
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        const pt = clientToSvgCoords(e.clientX, e.clientY);
+                        svgRef.current?.setPointerCapture?.(e.pointerId);
+                        beginWireRouteDrag(w.id);
+                        wireDrag2DRef.current = {
+                          wireId: w.id,
+                          end: 'mid',
+                          startX: pt.x,
+                          startY: pt.y,
+                          baseCtrlX: ctrl?.x ?? 0,
+                          baseCtrlY: ctrl?.y ?? 0,
+                          previewHole: null,
+                        };
+                      }}
+                    />
+                  </>
+                )}
               </g>
             );
           })}
@@ -1569,8 +1794,8 @@ export const BreadboardCanvas: React.FC = () => {
             );
           })}
 
-          {/* Replicate Mode Target Hole Highlights */}
-          {Array.from(replicateTargetHoles).map((hId) => {
+          {/* Replicate & Copilot Mode Target Hole Highlights */}
+          {Array.from(new Set([...replicateTargetHoles, ...copilotHighlightHoles])).map((hId) => {
             const { x, y } = holeToXY(hId);
             return (
               <g key={`rep-target-${hId}`} className="pointer-events-none">
