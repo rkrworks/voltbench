@@ -2,21 +2,29 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookMarked,
+  Bot,
   Bug,
   CheckCircle2,
   ClipboardCheck,
+  Copy,
   FileSpreadsheet,
+  Focus,
   Gauge,
   GraduationCap,
   Info,
   RotateCw,
+  Send,
+  ShieldAlert,
   SkipForward,
   Sliders,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import { COMPONENT_LIBRARY } from '../../data/components';
 import { EXPERIMENTS } from '../../data/experiments';
+import { formatHoleLabel } from '../../engine/breadboard';
 import { buildConnectionGuide, evaluateReplicateStep } from '../../engine/connectionGuide';
+import { askCircuitCopilot, COPILOT_SUGGESTED_QUESTIONS, CopilotResponse } from '../../engine/copilot';
 import {
   formatCapacitance,
   formatCurrent,
@@ -26,6 +34,7 @@ import {
   getResistorColorBands,
 } from '../../engine/colorCode';
 import { getLdrResistance } from '../../engine/solver';
+import { WireColor } from '../../engine/types';
 import { CHALLENGES } from '../../engine/verifier';
 import { useLabStore } from '../../store/labStore';
 import { InstrumentsPanel } from '../instruments/InstrumentsPanel';
@@ -36,9 +45,23 @@ export const RightSidebar: React.FC = () => {
     setRightTab,
     components,
     selectedComponentId,
+    selectedWireId,
+    selectComponent,
     updateComponentProps,
     rotateComponent,
+    duplicateComponent,
+    copySelectedComponent,
     removeComponent,
+    updateWireProps,
+    updateWireRoute,
+    duplicateWire,
+    removeWire,
+    triggerCameraCommand,
+    setCopilotHighlights,
+    psu,
+    updatePsu,
+    diagnostics,
+    applyDiagnosticFix,
     simulation,
     activeExperimentId,
     verification,
@@ -74,9 +97,15 @@ export const RightSidebar: React.FC = () => {
 
   const [examInput, setExamInput] = useState('');
   const [confirmSkipStepId, setConfirmSkipStepId] = useState<string | null>(null);
+  const [confirmFixId, setConfirmFixId] = useState<string | null>(null);
+  const [copilotInput, setCopilotInput] = useState('');
+  const [copilotAnswer, setCopilotAnswer] = useState<CopilotResponse | null>(null);
   const selectedComp = components.find((c) => c.id === selectedComponentId) ?? null;
+  const selectedWire = wires.find((w) => w.id === selectedWireId) ?? null;
   const selectedDef = selectedComp ? COMPONENT_LIBRARY[selectedComp.type] : null;
   const selectedSim = selectedComp ? simulation.components[selectedComp.id] : null;
+  const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+  const warnCount = diagnostics.filter((d) => d.severity === 'warning').length;
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
   const activeChallenge = CHALLENGES.find((c) => c.id === activeChallengeId);
   const hideFaultDetails = Boolean(activeFaultSession && !activeFaultSession.submitted);
@@ -117,7 +146,7 @@ export const RightSidebar: React.FC = () => {
       />
 
       {/* Tabs */}
-      <div role="tablist" className="grid grid-cols-3 border-b border-bench-border text-[11px] font-medium">
+      <div role="tablist" className="grid grid-cols-4 border-b border-bench-border text-[10.5px] font-medium">
         <button
           role="tab"
           aria-selected={rightTab === 'instruments'}
@@ -142,7 +171,25 @@ export const RightSidebar: React.FC = () => {
           }`}
         >
           <Sliders className="h-3.5 w-3.5" />
-          Inspector
+          Inspect
+        </button>
+        <button
+          role="tab"
+          aria-selected={rightTab === 'diagnostics'}
+          onClick={() => setRightTab('diagnostics')}
+          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
+            rightTab === 'diagnostics'
+              ? 'border-bench-accent text-bench-ink'
+              : 'border-transparent text-bench-muted hover:text-bench-ink'
+          }`}
+        >
+          <ShieldAlert className={`h-3.5 w-3.5 ${errorCount > 0 ? 'text-bench-danger' : warnCount > 0 ? 'text-bench-amber' : ''}`} />
+          Checks
+          {(errorCount + warnCount) > 0 && (
+            <span className={`rounded-full px-1 font-mono text-[9px] font-bold text-white ${errorCount > 0 ? 'bg-bench-danger' : 'bg-bench-amber'}`}>
+              {errorCount + warnCount}
+            </span>
+          )}
         </button>
         <button
           role="tab"
@@ -155,7 +202,7 @@ export const RightSidebar: React.FC = () => {
           }`}
         >
           <BookMarked className="h-3.5 w-3.5" />
-          Lab Guide
+          Guide
         </button>
       </div>
 
@@ -163,12 +210,87 @@ export const RightSidebar: React.FC = () => {
       <div className="flex-1 overflow-y-auto">
         {rightTab === 'instruments' && <InstrumentsPanel />}
 
-        {/* COMPONENT INSPECTOR */}
+        {/* COMPONENT & WIRE INSPECTOR */}
         {rightTab === 'inspector' && (
           <div className="p-3 text-xs">
-            {!selectedComp || !selectedDef ? (
+            {selectedWire ? (
+              <div className="space-y-3">
+                <div className="flex items-start justify-between border-b border-bench-border pb-2.5">
+                  <div>
+                    <div className="font-mono text-xs font-semibold text-bench-accent">
+                      JUMPER WIRE
+                    </div>
+                    <div className="text-sm font-semibold text-bench-ink">
+                      {formatHoleLabel(selectedWire.from)} → {formatHoleLabel(selectedWire.to)}
+                    </div>
+                  </div>
+                  <div className="flex gap-1">
+                    <button
+                      onClick={() => duplicateWire(selectedWire.id)}
+                      className="rounded-sharp border border-bench-border p-1.5 text-bench-muted hover:text-bench-ink"
+                      title="Duplicate wire"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      onClick={() => removeWire(selectedWire.id)}
+                      className="rounded-sharp border border-bench-danger/40 p-1.5 text-bench-danger hover:bg-bench-danger/10"
+                      title="Delete wire"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5 rounded-panel border border-bench-border bg-bench-panel p-2.5">
+                  <div>
+                    <label className="block text-[10.5px] font-medium text-bench-muted">Wire Label</label>
+                    <input
+                      type="text"
+                      value={selectedWire.label ?? ''}
+                      placeholder="e.g. +5V Rail, Output Sig"
+                      onChange={(e) => updateWireProps(selectedWire.id, { label: e.target.value })}
+                      className="mt-1 w-full rounded-sharp border border-bench-border bg-bench-surface px-2 py-1 text-xs text-bench-ink"
+                    />
+                  </div>
+                  <div>
+                    <div className="mb-1 text-[10.5px] font-medium text-bench-muted">Wire Insulation Colour</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['#ef4444', '#1e293b', '#eab308', '#22c55e', '#3b82f6', '#f97316', '#06b6d4', '#e2e8f0'] as WireColor[]).map((hex) => (
+                        <button
+                          key={hex}
+                          onClick={() => updateWireProps(selectedWire.id, { color: hex })}
+                          aria-label={`Set wire colour ${hex}`}
+                          className={`h-5 w-5 rounded-full border ${
+                            selectedWire.color === hex
+                              ? 'ring-2 ring-bench-accent ring-offset-1 ring-offset-bench-panel'
+                              : 'border-bench-border-strong'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-bench-border pt-2 font-mono text-[11px]">
+                    <span className="text-bench-muted">Live Wire Current</span>
+                    <strong className="text-bench-accent">
+                      {formatCurrent(simulation.wireCurrents[selectedWire.id] ?? 0)}
+                    </strong>
+                  </div>
+                  <button
+                    onClick={() => updateWireRoute(selectedWire.id, [])}
+                    className="w-full rounded-sharp border border-bench-border bg-bench-surface py-1 text-[11px] text-bench-muted hover:text-bench-ink"
+                  >
+                    Reset Visual Route Curve
+                  </button>
+                </div>
+                <p className="text-[10.5px] text-bench-muted">
+                  Tip: Drag the orange endpoints in 3D/2D to change electrical holes, or drag the teal midpoint to adjust wire arch visually.
+                </p>
+              </div>
+            ) : !selectedComp || !selectedDef ? (
               <div className="rounded-panel border border-dashed border-bench-border p-6 text-center text-bench-muted">
-                Click any component on the breadboard to inspect its pin voltages, adjust values, or test fault conditions.
+                Click any component or jumper wire in 3D, 2D, or Schematic view to inspect live telemetry and configure parameters.
               </div>
             ) : (
               <div className="space-y-3">
@@ -180,6 +302,22 @@ export const RightSidebar: React.FC = () => {
                     <div className="text-sm font-semibold text-bench-ink">{selectedDef.name}</div>
                   </div>
                   <div className="flex gap-1">
+                    <button
+                      onClick={() => triggerCameraCommand('focus')}
+                      className="rounded-sharp border border-bench-border p-1.5 text-bench-accent hover:border-bench-accent"
+                      title="Focus 3D camera"
+                      aria-label="Focus 3D camera on component"
+                    >
+                      <Focus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      onClick={() => duplicateComponent(selectedComp.id)}
+                      className="rounded-sharp border border-bench-border p-1.5 text-bench-muted hover:text-bench-ink"
+                      title="Duplicate component"
+                      aria-label="Duplicate component"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
                     {!selectedDef.isDip && (
                       <button
                         onClick={() => rotateComponent(selectedComp.id)}
@@ -262,6 +400,32 @@ export const RightSidebar: React.FC = () => {
                             </button>
                           ))}
                         </div>
+                        <div className="mt-2 grid grid-cols-2 gap-1.5 border-t border-bench-border pt-2 font-mono text-[10px]">
+                          <label className="text-bench-muted">
+                            Tolerance:
+                            <select
+                              value={selectedComp.props.tolerance ?? 5}
+                              onChange={(e) => updateComponentProps(selectedComp.id, { tolerance: Number(e.target.value) })}
+                              className="ml-1 rounded-sharp border border-bench-border bg-bench-surface px-1 text-bench-ink"
+                            >
+                              <option value={1}>±1%</option>
+                              <option value={5}>±5%</option>
+                              <option value={10}>±10%</option>
+                            </select>
+                          </label>
+                          <label className="text-bench-muted">
+                            Rating:
+                            <select
+                              value={selectedComp.props.powerRatingW ?? 0.25}
+                              onChange={(e) => updateComponentProps(selectedComp.id, { powerRatingW: Number(e.target.value) })}
+                              className="ml-1 rounded-sharp border border-bench-border bg-bench-surface px-1 text-bench-ink"
+                            >
+                              <option value={0.25}>0.25 W</option>
+                              <option value={0.5}>0.5 W</option>
+                              <option value={1}>1 W</option>
+                            </select>
+                          </label>
+                        </div>
                       </div>
                     )}
 
@@ -306,6 +470,32 @@ export const RightSidebar: React.FC = () => {
                               {formatCapacitance(val)}
                             </button>
                           ))}
+                        </div>
+                        <div className="mt-2 grid grid-cols-2 gap-1.5 border-t border-bench-border pt-2 font-mono text-[10px]">
+                          <label className="text-bench-muted">
+                            Rating:
+                            <select
+                              value={selectedComp.props.voltageRating ?? 25}
+                              onChange={(e) => updateComponentProps(selectedComp.id, { voltageRating: Number(e.target.value) })}
+                              className="ml-1 rounded-sharp border border-bench-border bg-bench-surface px-1 text-bench-ink"
+                            >
+                              <option value={16}>16 V</option>
+                              <option value={25}>25 V</option>
+                              <option value={50}>50 V</option>
+                            </select>
+                          </label>
+                          <label className="text-bench-muted">
+                            ESR (Ω):
+                            <input
+                              type="number"
+                              min={0}
+                              max={20}
+                              step={0.1}
+                              value={selectedComp.props.esr ?? 0}
+                              onChange={(e) => updateComponentProps(selectedComp.id, { esr: Number(e.target.value) })}
+                              className="ml-1 w-12 rounded-sharp border border-bench-border bg-bench-surface px-1 text-bench-ink"
+                            />
+                          </label>
                         </div>
                       </div>
                     )}
@@ -464,6 +654,89 @@ export const RightSidebar: React.FC = () => {
                       </button>
                     )}
 
+                    {selectedComp.type === 'diode_si' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Target Forward Vf</span>
+                          <strong className="text-bench-ink">{(selectedComp.props.vf ?? 0.7).toFixed(2)} V</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.3}
+                          max={1.1}
+                          step={0.05}
+                          aria-label="Diode Forward Voltage Vf"
+                          value={selectedComp.props.vf ?? 0.7}
+                          onChange={(e) => updateComponentProps(selectedComp.id, { vf: Number(e.target.value) })}
+                          className="mt-1 w-full accent-teal-600"
+                        />
+                      </div>
+                    )}
+
+                    {selectedComp.type === 'mosfet_n' && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Gate Threshold Vth</span>
+                          <strong className="text-bench-ink">{(selectedComp.props.vth ?? 2.0).toFixed(1)} V</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={1.0}
+                          max={4.0}
+                          step={0.1}
+                          aria-label="MOSFET Threshold Voltage Vth"
+                          value={selectedComp.props.vth ?? 2.0}
+                          onChange={(e) => updateComponentProps(selectedComp.id, { vth: Number(e.target.value) })}
+                          className="mt-1 w-full accent-teal-600"
+                        />
+                      </div>
+                    )}
+
+                    {(selectedComp.type === 'opamp_741' || selectedComp.type === 'opamp_358') && (
+                      <div>
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Open-Loop Gain A_OL</span>
+                          <strong className="text-bench-ink">{(selectedComp.props.gain ?? 50000).toLocaleString()}</strong>
+                        </div>
+                        <input
+                          type="range"
+                          min={1000}
+                          max={100000}
+                          step={1000}
+                          aria-label="Op-Amp Open Loop Gain"
+                          value={selectedComp.props.gain ?? 50000}
+                          onChange={(e) => updateComponentProps(selectedComp.id, { gain: Number(e.target.value) })}
+                          className="mt-1 w-full accent-teal-600"
+                        />
+                      </div>
+                    )}
+
+                    {selectedComp.type === 'dc_supply_tap' && (
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-bench-muted">Bench Channel ({selectedComp.props.channel ?? 'A'})</span>
+                          <strong className="text-bench-ink">
+                            {(selectedComp.props.channel ?? 'A') === 'A'
+                              ? `${psu.chAVoltage.toFixed(1)} V`
+                              : (selectedComp.props.channel ?? 'A') === 'B'
+                                ? `${psu.chBVoltage.toFixed(1)} V`
+                                : selectedComp.props.channel}
+                          </strong>
+                        </div>
+                        {(selectedComp.props.channel === 'A' || !selectedComp.props.channel) && (
+                          <input
+                            type="range"
+                            min={0}
+                            max={30}
+                            step={0.5}
+                            value={psu.chAVoltage}
+                            onChange={(e) => updatePsu({ chAVoltage: Number(e.target.value) })}
+                            className="w-full accent-teal-600"
+                          />
+                        )}
+                      </div>
+                    )}
+
                     {selectedComp.type === 'battery' && (
                       <div>
                         <div className="flex justify-between font-mono text-[11px]">
@@ -545,14 +818,202 @@ export const RightSidebar: React.FC = () => {
 
                 {/* Educational Component Info Card */}
                 <div className="rounded-panel border border-bench-border bg-bench-panel p-2.5">
-                  <div className="mb-1 flex items-center gap-1 font-semibold text-bench-ink">
-                    <Info className="h-3.5 w-3.5 text-bench-accent" />
-                    Component Function
+                  <div className="mb-1 flex items-center justify-between font-semibold text-bench-ink">
+                    <span className="flex items-center gap-1">
+                      <Info className="h-3.5 w-3.5 text-bench-accent" />
+                      Component Function
+                    </span>
+                    <button
+                      onClick={() => copySelectedComponent()}
+                      className="font-mono text-[10px] text-bench-accent hover:underline"
+                    >
+                      Copy (Ctrl+C)
+                    </button>
                   </div>
                   <p className="leading-relaxed text-bench-muted">{selectedDef.functionInfo}</p>
                 </div>
               </div>
             )}
+          </div>
+        )}
+
+        {/* LIVE ELECTRICAL PROBLEM CHECKER + CIRCUIT COPILOT */}
+        {rightTab === 'diagnostics' && (
+          <div className="space-y-4 p-3 text-xs">
+            {/* 1. Live Diagnostics Panel */}
+            <section className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1.5 font-semibold text-bench-ink">
+                  <ShieldAlert className="h-3.5 w-3.5 text-bench-accent" />
+                  Live Problem Checker
+                </span>
+                <span className="font-mono text-[10px] text-bench-muted">
+                  {diagnostics.length} check(s)
+                </span>
+              </div>
+
+              <div className="space-y-2">
+                {diagnostics.map((d) => (
+                  <div
+                    key={d.id}
+                    onClick={() => {
+                      if (d.componentId) {
+                        selectComponent(d.componentId);
+                        triggerCameraCommand('focus');
+                      }
+                      if (d.holeIds) {
+                        setCopilotHighlights(d.componentId ? [d.componentId] : [], d.holeIds);
+                      }
+                    }}
+                    className={`cursor-pointer rounded-panel border p-2.5 transition-colors ${
+                      d.severity === 'error'
+                        ? 'border-red-500/40 bg-red-500/10'
+                        : d.severity === 'warning'
+                          ? 'border-amber-500/40 bg-amber-500/10'
+                          : d.severity === 'success'
+                            ? 'border-emerald-500/40 bg-emerald-500/10'
+                            : 'border-bench-border bg-bench-panel'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-semibold text-bench-ink">{d.title}</span>
+                      <span className="rounded-sharp bg-bench-surface px-1.5 py-0.5 font-mono text-[9px] uppercase text-bench-muted">
+                        {d.category}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[11px] leading-relaxed text-bench-ink">{d.whyMatters}</p>
+                    {d.evidence && (
+                      <div className="mt-1 font-mono text-[10px] text-bench-muted">
+                        Evidence: {d.evidence}
+                      </div>
+                    )}
+                    <div className="mt-1 text-[10.5px] text-bench-accent">
+                      <strong>Fix:</strong> {d.suggestion}
+                    </div>
+
+                    {d.fix && (
+                      <div className="mt-2 border-t border-bench-border/60 pt-1.5" onClick={(e) => e.stopPropagation()}>
+                        {confirmFixId === d.id ? (
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="text-[10px] text-bench-ink">{d.fix.description}</span>
+                            <div className="flex shrink-0 gap-1">
+                              <button
+                                onClick={() => {
+                                  applyDiagnosticFix(d.fix!);
+                                  setConfirmFixId(null);
+                                }}
+                                className="rounded-sharp bg-bench-accent px-2 py-0.5 text-[10px] font-semibold text-white"
+                              >
+                                Confirm
+                              </button>
+                              <button
+                                onClick={() => setConfirmFixId(null)}
+                                className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 text-[10px] text-bench-muted"
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={() => setConfirmFixId(d.id)}
+                            className="flex items-center gap-1 rounded-sharp border border-bench-accent/50 bg-bench-surface px-2 py-0.5 text-[10.5px] font-medium text-bench-accent hover:bg-bench-accent hover:text-white"
+                          >
+                            <Sparkles className="h-3 w-3" /> {d.fix.label}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </section>
+
+            {/* 2. Deterministic Circuit Copilot */}
+            <section className="space-y-2 border-t border-bench-border pt-3">
+              <div className="flex items-center gap-1.5 font-semibold text-bench-ink">
+                <Bot className="h-3.5 w-3.5 text-bench-accent" />
+                Circuit Copilot (Solver-Driven Q&A)
+              </div>
+
+              <div className="flex flex-wrap gap-1">
+                {COPILOT_SUGGESTED_QUESTIONS.map((q) => (
+                  <button
+                    key={q}
+                    onClick={() => {
+                      const res = askCircuitCopilot({
+                        question: q,
+                        components,
+                        wires,
+                        psu,
+                        sim: simulation,
+                        diagnostics,
+                        selectedComponentId,
+                      });
+                      setCopilotAnswer(res);
+                      setCopilotHighlights(res.highlightComponentIds, res.highlightHoles);
+                    }}
+                    className="rounded-sharp border border-bench-border bg-bench-panel px-2 py-1 text-left text-[10px] text-bench-ink hover:border-bench-accent"
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (!copilotInput.trim()) return;
+                  const res = askCircuitCopilot({
+                    question: copilotInput.trim(),
+                    components,
+                    wires,
+                    psu,
+                    sim: simulation,
+                    diagnostics,
+                    selectedComponentId,
+                  });
+                  setCopilotAnswer(res);
+                  setCopilotHighlights(res.highlightComponentIds, res.highlightHoles);
+                  setCopilotInput('');
+                }}
+                className="flex gap-1"
+              >
+                <input
+                  type="text"
+                  value={copilotInput}
+                  onChange={(e) => setCopilotInput(e.target.value)}
+                  placeholder="Ask Copilot (e.g. why is LED off?)..."
+                  className="min-w-0 flex-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1 text-xs text-bench-ink"
+                />
+                <button
+                  type="submit"
+                  aria-label="Ask Circuit Copilot"
+                  className="rounded-sharp bg-bench-accent px-2.5 py-1 text-white hover:bg-bench-accent-hover"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                </button>
+              </form>
+
+              {copilotAnswer && (
+                <div className="space-y-2 rounded-panel border border-bench-accent/40 bg-bench-accent-soft p-2.5">
+                  <div className="font-semibold text-bench-ink">{copilotAnswer.headline}</div>
+                  <ul className="space-y-1 text-[11px] text-bench-ink">
+                    {copilotAnswer.reasoning.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                  {copilotAnswer.equations.length > 0 && (
+                    <div className="rounded-sharp border border-bench-border bg-bench-surface px-2 py-1.5 font-mono text-[10px] text-bench-accent">
+                      {copilotAnswer.equations.join('  |  ')}
+                    </div>
+                  )}
+                  <div className="text-[10.5px] text-bench-muted">
+                    <strong className="text-bench-ink">Expected:</strong> {copilotAnswer.expectedBehavior}
+                  </div>
+                </div>
+              )}
+            </section>
           </div>
         )}
 

@@ -5,18 +5,35 @@ import {
   Cpu,
   Download,
   FolderOpen,
+  Info,
   Plus,
   Save,
   Search,
+  Sparkles,
+  Star,
   Trash2,
   Trophy,
   Upload,
 } from 'lucide-react';
-import { COMPONENT_CATEGORIES, COMPONENT_LIBRARY } from '../../data/components';
+import { COMPONENT_LIBRARY } from '../../data/components';
 import { EXPERIMENTS } from '../../data/experiments';
-import { ComponentType } from '../../engine/types';
+import { ComponentDefinition, ComponentType } from '../../engine/types';
 import { CHALLENGES } from '../../engine/verifier';
 import { useLabStore } from '../../store/labStore';
+import { SchematicSymbolSvg } from '../breadboard/SchematicView';
+
+const CATALOG_FILTERS: { id: string; label: string; match: (c: ComponentDefinition) => boolean }[] = [
+  { id: 'all', label: 'All', match: () => true },
+  { id: 'resistors', label: 'Resistors/Pots', match: (c) => c.type === 'resistor' || c.type === 'variable_resistor' || c.type === 'potentiometer' },
+  { id: 'reactive', label: 'Caps & Inductors', match: (c) => c.type === 'capacitor_ceramic' || c.type === 'capacitor_electrolytic' || c.type === 'inductor' },
+  { id: 'diodes', label: 'Diodes & LEDs', match: (c) => c.type === 'diode_si' || c.type === 'diode_zener' || c.type === 'led' || c.type === 'photodiode' },
+  { id: 'transistors', label: 'BJTs & FETs', match: (c) => c.type === 'bjt_npn' || c.type === 'bjt_pnp' || c.type === 'jfet_n' || c.type === 'mosfet_n' },
+  { id: 'ics', label: 'Op-Amps & Timers', match: (c) => c.type === 'opamp_741' || c.type === 'opamp_358' || c.type === 'ic_555' || c.type === 'myrio' },
+  { id: 'sources', label: 'Sources & GND', match: (c) => c.category === 'source' },
+  { id: 'switches', label: 'Switches', match: (c) => c.category === 'control' },
+  { id: 'sensors', label: 'Sensors', match: (c) => c.category === 'sensor' },
+  { id: 'outputs', label: 'Outputs & BT', match: (c) => c.category === 'output' },
+];
 
 export const LeftSidebar: React.FC = () => {
   const {
@@ -24,8 +41,14 @@ export const LeftSidebar: React.FC = () => {
     setLeftTab,
     activeExperimentId,
     activeAltPreset,
+    workMode,
     selectExperiment,
+    startFreePractice,
     addComponent,
+    recentComponents,
+    favoriteComponents,
+    toggleFavoriteComponent,
+    setDraggedCatalogType,
     savedCircuits,
     saveCurrentCircuit,
     loadSavedCircuit,
@@ -42,15 +65,17 @@ export const LeftSidebar: React.FC = () => {
   } = useLabStore();
 
   const [search, setSearch] = useState('');
-  const [compCategory, setCompCategory] = useState('all');
+  const [compFilter, setCompFilter] = useState('all');
+  const [expandedInfoType, setExpandedInfoType] = useState<string | null>(null);
   const [saveName, setSaveName] = useState('');
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const examLocked = Boolean(activeExam && !activeExam.result);
 
   const filteredComponents = useMemo(() => {
     const q = search.trim().toLowerCase();
+    const filterObj = CATALOG_FILTERS.find((f) => f.id === compFilter) ?? CATALOG_FILTERS[0];
     return Object.values(COMPONENT_LIBRARY).filter((c) => {
-      const catOk = compCategory === 'all' || c.category === compCategory;
+      const catOk = filterObj.match(c);
       const qOk =
         !q ||
         c.name.toLowerCase().includes(q) ||
@@ -59,7 +84,7 @@ export const LeftSidebar: React.FC = () => {
         (c.partNumbers?.some((p) => p.toLowerCase().includes(q)) ?? false);
       return catOk && qOk;
     });
-  }, [search, compCategory]);
+  }, [search, compFilter]);
 
   const filteredExperiments = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -97,7 +122,7 @@ export const LeftSidebar: React.FC = () => {
     const startX = e.clientX;
     const startW = panelSizes.leftWidth;
     const onMove = (ev: PointerEvent) => {
-      const next = Math.max(210, Math.min(380, startW + (ev.clientX - startX)));
+      const next = Math.max(220, Math.min(400, startW + (ev.clientX - startX)));
       setPanelSizes({ leftWidth: next });
     };
     const onUp = () => {
@@ -112,48 +137,75 @@ export const LeftSidebar: React.FC = () => {
     <aside
       style={{ width: panelSizes.leftWidth }}
       className="relative flex h-full shrink-0 flex-col border-r border-bench-border bg-bench-surface"
-      aria-label="Left Curriculum and Component Sidebar"
+      aria-label="Circuit Studio Catalogue and CBIT Curriculum Sidebar"
     >
+      {/* Entry Paths Header: Guided Experiments vs Free Practice (Empty Board) */}
+      <div className="grid grid-cols-2 gap-1.5 border-b border-bench-border bg-bench-panel p-2 text-[10.5px]">
+        <button
+          onClick={() => setLeftTab('experiments')}
+          className={`rounded-sharp border px-2 py-1.5 font-semibold transition-colors ${
+            workMode !== 'independent'
+              ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+              : 'border-bench-border bg-bench-surface text-bench-muted hover:text-bench-ink'
+          }`}
+        >
+          Guided Labs (13)
+        </button>
+        <button
+          onClick={startFreePractice}
+          disabled={examLocked}
+          className={`flex items-center justify-center gap-1 rounded-sharp border px-2 py-1.5 font-semibold transition-colors disabled:opacity-45 ${
+            workMode === 'independent'
+              ? 'border-bench-accent bg-bench-accent text-white'
+              : 'border-bench-border bg-bench-surface text-bench-ink hover:border-bench-accent'
+          }`}
+          title="Open Circuit Studio with a completely empty 3D breadboard"
+        >
+          <Sparkles className="h-3 w-3" />
+          Free Practice
+        </button>
+      </div>
+
       {/* Tab Bar */}
       <div role="tablist" className="grid grid-cols-3 border-b border-bench-border text-[11px] font-medium">
         <button
           role="tab"
           aria-selected={leftTab === 'experiments'}
           onClick={() => setLeftTab('experiments')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
+          className={`flex items-center justify-center gap-1 py-2 border-b-2 transition-colors ${
             leftTab === 'experiments'
               ? 'border-bench-accent text-bench-ink'
               : 'border-transparent text-bench-muted hover:text-bench-ink'
           }`}
         >
           <BookOpen className="h-3.5 w-3.5" />
-          Labs (13)
+          Labs
         </button>
         <button
           role="tab"
           aria-selected={leftTab === 'components'}
           onClick={() => setLeftTab('components')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
+          className={`flex items-center justify-center gap-1 py-2 border-b-2 transition-colors ${
             leftTab === 'components'
               ? 'border-bench-accent text-bench-ink'
               : 'border-transparent text-bench-muted hover:text-bench-ink'
           }`}
         >
           <Cpu className="h-3.5 w-3.5" />
-          Parts
+          Catalogue
         </button>
         <button
           role="tab"
           aria-selected={leftTab === 'saved'}
           onClick={() => setLeftTab('saved')}
-          className={`flex items-center justify-center gap-1 py-2.5 border-b-2 transition-colors ${
+          className={`flex items-center justify-center gap-1 py-2 border-b-2 transition-colors ${
             leftTab === 'saved'
               ? 'border-bench-accent text-bench-ink'
               : 'border-transparent text-bench-muted hover:text-bench-ink'
           }`}
         >
           <Trophy className="h-3.5 w-3.5" />
-          Practice
+          Saved
         </button>
       </div>
 
@@ -167,7 +219,7 @@ export const LeftSidebar: React.FC = () => {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               aria-label={leftTab === 'experiments' ? 'Filter 13 CBIT labs' : 'Search components'}
-              placeholder={leftTab === 'experiments' ? 'Filter 13 CBIT labs...' : 'Search parts (741, BY127...)'}
+              placeholder={leftTab === 'experiments' ? 'Filter 13 CBIT labs...' : 'Search parts (741, BY127, MOSFET...)'}
               className="w-full rounded-sharp border border-bench-border bg-bench-panel py-1.5 pl-8 pr-2.5 text-xs text-bench-ink placeholder:text-bench-muted focus:border-bench-accent focus:outline-none"
             />
           </div>
@@ -185,7 +237,7 @@ export const LeftSidebar: React.FC = () => {
               </div>
             )}
             {filteredExperiments.map((exp) => {
-              const isActive = activeExperimentId === exp.id && !activeChallengeId;
+              const isActive = activeExperimentId === exp.id && !activeChallengeId && workMode !== 'independent';
               return (
                 <div
                   key={exp.id}
@@ -243,16 +295,65 @@ export const LeftSidebar: React.FC = () => {
           </div>
         )}
 
-        {/* TAB 2: COMPONENT LIBRARY */}
+        {/* TAB 2: CIRCUIT STUDIO SEARCHABLE COMPONENT CATALOGUE */}
         {leftTab === 'components' && (
-          <div className="space-y-2">
+          <div className="space-y-2.5">
+            {/* Favorites & Recent Quick Chips */}
+            {(favoriteComponents.length > 0 || recentComponents.length > 0) && !search && compFilter === 'all' && (
+              <div className="space-y-1.5 rounded-panel border border-bench-border bg-bench-panel p-2">
+                {favoriteComponents.length > 0 && (
+                  <div>
+                    <div className="mb-1 flex items-center gap-1 font-mono text-[9.5px] uppercase text-bench-amber">
+                      <Star className="h-3 w-3 fill-current" /> Favourites
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {favoriteComponents.slice(0, 6).map((t) => {
+                        const d = COMPONENT_LIBRARY[t];
+                        if (!d) return null;
+                        return (
+                          <button
+                            key={`fav-${t}`}
+                            onClick={() => addComponent(t, 18, d.isDip ? 4 : 2, true)}
+                            className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 text-[10px] text-bench-ink hover:border-bench-accent"
+                          >
+                            + {d.shortName}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                {recentComponents.length > 0 && (
+                  <div>
+                    <div className="mb-1 font-mono text-[9.5px] uppercase text-bench-muted">Recently Used</div>
+                    <div className="flex flex-wrap gap-1">
+                      {recentComponents.slice(0, 4).map((t) => {
+                        const d = COMPONENT_LIBRARY[t];
+                        if (!d) return null;
+                        return (
+                          <button
+                            key={`rec-${t}`}
+                            onClick={() => addComponent(t, 18, d.isDip ? 4 : 2, true)}
+                            className="rounded-sharp border border-bench-border bg-bench-surface px-1.5 py-0.5 text-[10px] text-bench-muted hover:border-bench-accent hover:text-bench-ink"
+                          >
+                            {d.shortName}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Category Filters */}
             <div className="flex flex-wrap gap-1">
-              {COMPONENT_CATEGORIES.map((cat) => (
+              {CATALOG_FILTERS.map((cat) => (
                 <button
                   key={cat.id}
-                  onClick={() => setCompCategory(cat.id)}
-                  className={`rounded-sharp border px-2 py-0.5 text-[10px] font-medium transition-colors ${
-                    compCategory === cat.id
+                  onClick={() => setCompFilter(cat.id)}
+                  className={`rounded-sharp border px-1.5 py-0.5 text-[10px] font-medium transition-colors ${
+                    compFilter === cat.id
                       ? 'border-bench-accent bg-bench-accent text-white'
                       : 'border-bench-border bg-bench-panel text-bench-muted hover:text-bench-ink'
                   }`}
@@ -263,38 +364,103 @@ export const LeftSidebar: React.FC = () => {
             </div>
 
             <p className="text-[10px] text-bench-muted">
-              Drag onto breadboard or click <strong className="text-bench-ink">+</strong> to insert.
+              Drag onto 3D / 2D breadboard or click <strong className="text-bench-ink">+</strong>. Click{' '}
+              <Info className="inline h-3 w-3" /> for pins & polarity.
             </p>
 
-            <div className="space-y-1">
-              {filteredComponents.map((comp) => (
-                <div
-                  key={comp.type}
-                  draggable
-                  onDragStart={(e) => {
-                    e.dataTransfer.setData('application/x-voltbench-comp', comp.type);
-                    e.dataTransfer.effectAllowed = 'copy';
-                  }}
-                  className="group flex items-start justify-between gap-2 rounded-panel border border-bench-border bg-bench-panel p-2 cursor-grab active:cursor-grabbing hover:border-bench-accent/60"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-xs font-medium text-bench-ink">
-                      {comp.shortName}
-                    </div>
-                    <div className="mt-0.5 line-clamp-1 text-[10px] text-bench-muted">
-                      {comp.partNumbers ? comp.partNumbers.join(' • ') : comp.description}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => addComponent(comp.type as ComponentType, 18, comp.isDip ? 4 : 2, true)}
-                    className="shrink-0 rounded-sharp border border-bench-border bg-bench-surface p-1 text-bench-muted hover:border-bench-accent hover:text-bench-accent"
-                    title={`Insert ${comp.shortName}`}
-                    aria-label={`Insert ${comp.shortName}`}
+            {/* Detailed Catalogue Cards */}
+            <div className="space-y-1.5">
+              {filteredComponents.map((comp) => {
+                const isFav = favoriteComponents.includes(comp.type);
+                const expanded = expandedInfoType === comp.type;
+                const polarized = comp.pins.some(
+                  (p) => p.role === 'anode' || p.role === 'cathode' || p.role === 'pos' || p.role === 'neg'
+                );
+
+                return (
+                  <div
+                    key={comp.type}
+                    draggable
+                    onDragStart={(e) => {
+                      e.dataTransfer.setData('application/x-voltbench-comp', comp.type);
+                      e.dataTransfer.effectAllowed = 'copy';
+                      setDraggedCatalogType(comp.type);
+                    }}
+                    onDragEnd={() => setDraggedCatalogType(null)}
+                    className="rounded-panel border border-bench-border bg-bench-panel p-2 cursor-grab active:cursor-grabbing hover:border-bench-accent/60"
                   >
-                    <Plus className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))}
+                    <div className="flex items-start gap-2">
+                      {/* Symbol Preview */}
+                      <svg
+                        viewBox="0 0 92 56"
+                        className="h-8 w-10 shrink-0 rounded-sharp border border-bench-border bg-bench-surface p-0.5 text-bench-ink"
+                      >
+                        <SchematicSymbolSvg
+                          comp={{
+                            id: 'preview',
+                            type: comp.type,
+                            label: comp.shortName,
+                            col: 1,
+                            row: 0,
+                            rotation: 0,
+                            props: comp.defaultProps,
+                          }}
+                        />
+                      </svg>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="truncate text-xs font-medium text-bench-ink">{comp.shortName}</span>
+                          <div className="flex items-center gap-0.5">
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                toggleFavoriteComponent(comp.type);
+                              }}
+                              aria-label={`Favourite ${comp.shortName}`}
+                              className={`p-0.5 ${isFav ? 'text-amber-500' : 'text-bench-muted hover:text-bench-ink'}`}
+                            >
+                              <Star className={`h-3 w-3 ${isFav ? 'fill-current' : ''}`} />
+                            </button>
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setExpandedInfoType(expanded ? null : comp.type);
+                              }}
+                              aria-label={`Pinout & details for ${comp.shortName}`}
+                              className="p-0.5 text-bench-muted hover:text-bench-accent"
+                            >
+                              <Info className="h-3 w-3" />
+                            </button>
+                            <button
+                              onClick={() => addComponent(comp.type as ComponentType, 18, comp.isDip ? 4 : 2, true)}
+                              className="ml-0.5 rounded-sharp border border-bench-border bg-bench-surface p-1 text-bench-muted hover:border-bench-accent hover:text-bench-accent"
+                              title={`Insert ${comp.shortName}`}
+                              aria-label={`Insert ${comp.shortName}`}
+                            >
+                              <Plus className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="mt-0.5 line-clamp-1 font-mono text-[9.5px] text-bench-muted">
+                          {comp.pins.length}-pin • {polarized ? 'Polarized' : 'Non-polar'} •{' '}
+                          {comp.partNumbers ? comp.partNumbers[0] : comp.category}
+                        </div>
+                      </div>
+                    </div>
+
+                    {expanded && (
+                      <div className="mt-2 space-y-1 border-t border-bench-border pt-1.5 text-[10.5px]">
+                        <div className="text-bench-ink">{comp.functionInfo}</div>
+                        <div className="font-mono text-[9.5px] text-bench-muted">
+                          Pins: {comp.pins.map((p) => p.label).join(' | ')}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           </div>
         )}
@@ -302,7 +468,6 @@ export const LeftSidebar: React.FC = () => {
         {/* TAB 3: CHALLENGES, SAVED CIRCUITS & JSON IMPORT/EXPORT */}
         {leftTab === 'saved' && (
           <div className="space-y-4">
-            {/* Challenges */}
             <div>
               <div className="mb-1.5 flex items-center justify-between text-[11px] font-semibold text-bench-ink">
                 <span className="flex items-center gap-1">
@@ -340,7 +505,6 @@ export const LeftSidebar: React.FC = () => {
               </div>
             </div>
 
-            {/* Export / Import JSON Recovery */}
             <div className="border-t border-bench-border pt-3">
               <div className="mb-1.5 text-[11px] font-semibold text-bench-ink">Circuit Backup (JSON)</div>
               <div className="grid grid-cols-2 gap-1.5">
@@ -368,7 +532,6 @@ export const LeftSidebar: React.FC = () => {
               </div>
             </div>
 
-            {/* Save / Load Local Circuits */}
             <div className="border-t border-bench-border pt-3">
               <div className="mb-1.5 flex items-center gap-1 text-[11px] font-semibold text-bench-ink">
                 <FolderOpen className="h-3.5 w-3.5 text-bench-accent" />

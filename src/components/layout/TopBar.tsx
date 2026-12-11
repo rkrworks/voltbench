@@ -1,12 +1,15 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
+  BarChart3,
   BookText,
   Box,
   Bug,
   Camera,
   CheckCircle2,
+  ChevronDown,
   ClipboardCheck,
   Command,
+  Compass,
   Cpu,
   FileSpreadsheet,
   GitBranch,
@@ -14,35 +17,53 @@ import {
   GraduationCap,
   HelpCircle,
   LineChart,
+  Maximize,
+  Minimize,
   Monitor,
   Moon,
   PanelLeft,
   PanelRight,
   Redo2,
   RotateCcw,
+  Share2,
   Sun,
+  Target,
   Trash,
   Undo2,
-  Zap,
 } from 'lucide-react';
 import { EXPERIMENTS } from '../../data/experiments';
-import { CurrentFlowMode, ThemeMode, ViewMode } from '../../engine/types';
+import { ThemeMode, ViewMode } from '../../engine/types';
 import { useLabStore, WorkspaceView } from '../../store/labStore';
 
-const WORKSPACES: {
+const PRIMARY_WORKSPACES: {
   id: WorkspaceView;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
 }[] = [
-  { id: 'bench', label: 'Bench', icon: Cpu },
-  { id: 'notebook', label: 'Notebook', icon: BookText },
-  { id: 'faultlab', label: 'Fault Lab', icon: Bug },
-  { id: 'explorer', label: 'Explorer', icon: LineChart },
-  { id: 'compare', label: 'Compare', icon: GitCompare },
-  { id: 'progress', label: 'Progress', icon: GraduationCap },
+  { id: 'bench', label: 'Studio', icon: Cpu },
+  { id: 'learntobuild', label: 'Learn', icon: Compass },
+  { id: 'graphs', label: 'Graphs', icon: BarChart3 },
+  { id: 'quests', label: 'Quests', icon: Target },
 ];
 
-export const TopBar: React.FC = () => {
+const LAB_MODULE_WORKSPACES: {
+  id: WorkspaceView;
+  label: string;
+  subtitle: string;
+  icon: React.ComponentType<{ className?: string }>;
+}[] = [
+  { id: 'notebook', label: 'Lab Notebook', subtitle: 'Tables, Calculations & PDF', icon: BookText },
+  { id: 'faultlab', label: 'Fault Lab', subtitle: 'Troubleshooting Exam', icon: Bug },
+  { id: 'explorer', label: 'Char. Explorer', subtitle: 'Device I-V Sandbox', icon: LineChart },
+  { id: 'compare', label: 'A/B Compare', subtitle: 'Snapshots & Timeline', icon: GitCompare },
+  { id: 'progress', label: 'Progress & Exam', subtitle: 'Quizzes & Practical', icon: GraduationCap },
+];
+
+interface TopBarProps {
+  onOpenShare: () => void;
+}
+
+export const TopBar: React.FC<TopBarProps> = ({ onOpenShare }) => {
   const {
     theme,
     setTheme,
@@ -50,8 +71,6 @@ export const TopBar: React.FC = () => {
     setWorkspaceView,
     viewMode,
     setViewMode,
-    currentFlowMode,
-    setCurrentFlowMode,
     leftSidebarOpen,
     setLeftSidebarOpen,
     rightSidebarOpen,
@@ -69,13 +88,17 @@ export const TopBar: React.FC = () => {
     redo,
     past,
     future,
+    focusedMode,
+    setFocusedMode,
     setCommandPaletteOpen,
     openTutorial,
     activeFaultSession,
     activeExam,
   } = useLabStore();
 
+  const [modulesOpen, setModulesOpen] = useState(false);
   const exp = EXPERIMENTS.find((e) => e.id === activeExperimentId);
+  const isModuleActive = LAB_MODULE_WORKSPACES.some((m) => m.id === workspaceView);
 
   const cycleTheme = () => {
     const order: ThemeMode[] = ['light', 'dark', 'system'];
@@ -83,16 +106,10 @@ export const TopBar: React.FC = () => {
     setTheme(next);
   };
 
-  const cycleFlow = () => {
-    const order: CurrentFlowMode[] = ['conventional', 'electron', 'off'];
-    const next = order[(order.indexOf(currentFlowMode) + 1) % order.length];
-    setCurrentFlowMode(next);
-  };
-
   return (
-    <header className="no-print flex h-12 shrink-0 items-center justify-between gap-2 border-b border-bench-border bg-bench-surface px-2.5 text-xs">
-      {/* Left: Brand Mark + Left Sidebar Toggle + Active Exp */}
-      <div className="flex min-w-0 items-center gap-2">
+    <header className="no-print relative flex h-12 shrink-0 items-center justify-between gap-2 border-b border-bench-border bg-bench-surface px-2.5 text-xs">
+      {/* Left: Brand + Sidebar Toggle + Workspace Navigation + View Mode Switcher */}
+      <div className="flex min-w-0 items-center gap-1.5">
         {workspaceView === 'bench' && (
           <button
             onClick={() => setLeftSidebarOpen(!leftSidebarOpen)}
@@ -105,11 +122,7 @@ export const TopBar: React.FC = () => {
           </button>
         )}
 
-        <button
-          onClick={() => setWorkspaceView('bench')}
-          className="flex items-center gap-2 text-left"
-          title="VoltBench Home"
-        >
+        <div className="flex shrink-0 items-center gap-1.5">
           <svg className="h-6 w-6 shrink-0" viewBox="0 0 24 24" fill="none" aria-hidden="true">
             <rect width="24" height="24" rx="5" fill="var(--elevated)" stroke="var(--border-strong)" />
             <path
@@ -120,62 +133,86 @@ export const TopBar: React.FC = () => {
               strokeLinejoin="round"
             />
           </svg>
-          <div className="hidden leading-tight xl:block">
+          <div className="hidden leading-tight sm:block">
             <div className="font-semibold tracking-tight text-bench-ink">VoltBench</div>
-            <div className="font-mono text-[9.5px] text-bench-muted">CBIT R-26 BES LAB</div>
+            <div className="font-mono text-[9px] text-bench-muted">
+              {workMode === 'independent' ? 'CIRCUIT STUDIO' : `CBIT R-26 • EXP ${exp?.number ?? ''}`}
+            </div>
           </div>
-        </button>
+        </div>
 
-        {exp && (
-          <div className="hidden min-w-0 items-center gap-1.5 border-l border-bench-border pl-2 2xl:flex">
-            <span className="rounded-sharp bg-bench-accent-soft px-1.5 py-0.5 font-mono text-[10px] font-semibold text-bench-accent">
-              EXP {exp.number}
-            </span>
-            <span className="max-w-[140px] truncate font-medium text-bench-ink">{exp.shortTitle}</span>
+        {/* Primary Workspace Switcher */}
+        <nav aria-label="Primary Workspaces" className="ml-1 flex items-center rounded-sharp border border-bench-border bg-bench-panel p-0.5">
+          {PRIMARY_WORKSPACES.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              onClick={() => setWorkspaceView(id)}
+              aria-current={workspaceView === id ? 'page' : undefined}
+              title={label}
+              className={`flex items-center gap-1 rounded-sharp px-2 py-1 text-[11px] font-medium transition-colors ${
+                workspaceView === id
+                  ? 'bg-bench-accent text-white'
+                  : 'text-bench-muted hover:text-bench-ink'
+              }`}
+            >
+              <Icon className="h-3.5 w-3.5" />
+              <span className="hidden md:inline">{label}</span>
+            </button>
+          ))}
+
+          {/* Lab Modules Dropdown */}
+          <div className="relative">
+            <button
+              onClick={() => setModulesOpen(!modulesOpen)}
+              aria-expanded={modulesOpen}
+              className={`flex items-center gap-1 rounded-sharp px-2 py-1 text-[11px] font-medium transition-colors ${
+                isModuleActive ? 'bg-bench-accent text-white' : 'text-bench-muted hover:text-bench-ink'
+              }`}
+            >
+              <span className="hidden sm:inline">Labs & Tools</span>
+              <ChevronDown className="h-3 w-3" />
+              {(Boolean(activeFaultSession && !activeFaultSession.submitted) || Boolean(activeExam && !activeExam.result)) && (
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+              )}
+            </button>
+            {modulesOpen && (
+              <>
+                <div className="fixed inset-0 z-40" onClick={() => setModulesOpen(false)} />
+                <div className="absolute left-0 top-full z-50 mt-1 w-56 rounded-panel border border-bench-border-strong bg-bench-surface p-1 shadow-xl">
+                  {LAB_MODULE_WORKSPACES.map(({ id, label, subtitle, icon: Icon }) => (
+                    <button
+                      key={id}
+                      onClick={() => {
+                        setWorkspaceView(id);
+                        setModulesOpen(false);
+                      }}
+                      className={`flex w-full items-center gap-2 rounded-sharp px-2.5 py-2 text-left transition-colors ${
+                        workspaceView === id
+                          ? 'bg-bench-accent-soft text-bench-accent'
+                          : 'text-bench-ink hover:bg-bench-elevated'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4 shrink-0" />
+                      <div>
+                        <div className="text-[11px] font-semibold">{label}</div>
+                        <div className="text-[10px] text-bench-muted">{subtitle}</div>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
           </div>
-        )}
-      </div>
-
-      {/* Center: Workspace Switcher + 2D/Schematic/3D View Mode */}
-      <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
-        <nav
-          aria-label="Primary Workspace Modules"
-          className="flex items-center rounded-sharp border border-bench-border bg-bench-panel p-0.5"
-        >
-          {WORKSPACES.map(({ id, label, icon: Icon }) => {
-            const active = workspaceView === id;
-            const showDot =
-              (id === 'faultlab' && Boolean(activeFaultSession && !activeFaultSession.submitted)) ||
-              (id === 'progress' && Boolean(activeExam && !activeExam.result));
-            return (
-              <button
-                key={id}
-                onClick={() => setWorkspaceView(id)}
-                aria-current={active ? 'page' : undefined}
-                title={label}
-                className={`relative flex shrink-0 items-center gap-1 rounded-sharp px-2 py-1 text-[11px] font-medium transition-colors ${
-                  active
-                    ? 'bg-bench-accent text-white'
-                    : 'text-bench-muted hover:text-bench-ink'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5" />
-                <span className="hidden md:inline">{label}</span>
-                {showDot && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-amber-400" aria-hidden="true" />
-                )}
-              </button>
-            );
-          })}
         </nav>
 
+        {/* 3D-First View Switcher */}
         {workspaceView === 'bench' && (
           <div className="flex shrink-0 items-center rounded-sharp border border-bench-border bg-bench-panel p-0.5">
             {(
               [
-                { id: '2d', label: '2D', icon: Cpu },
-                { id: 'schematic', label: 'Schem', icon: GitBranch },
                 { id: '3d', label: '3D', icon: Box },
+                { id: 'schematic', label: 'Schem', icon: GitBranch },
+                { id: '2d', label: '2D', icon: Cpu },
               ] as { id: ViewMode; label: string; icon: React.ComponentType<{ className?: string }> }[]
             ).map(({ id, label, icon: Icon }) => (
               <button
@@ -197,36 +234,36 @@ export const TopBar: React.FC = () => {
         )}
       </div>
 
-      {/* Right: Bench Actions, Snapshot, Undo/Redo, Reset, Command Palette, Theme */}
+      {/* Right: Workbench Actions, Share, Tutorial, Focus, Undo/Redo, Reset, Theme */}
       <div className="flex shrink-0 items-center gap-1">
         {workspaceView === 'bench' && (
           <>
             <button
               onClick={startReplicateMode}
               aria-pressed={workMode === 'replicate'}
-              className={`hidden items-center gap-1 rounded-sharp border px-2 py-1.5 text-[11px] font-medium lg:flex ${
+              className={`hidden items-center gap-1 rounded-sharp border px-2 py-1.5 text-[11px] font-medium xl:flex ${
                 workMode === 'replicate'
                   ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
                   : 'border-bench-border bg-bench-panel text-bench-ink hover:border-bench-accent'
               }`}
-              title="Replicate Mode: Guided hole-by-hole replication"
+              title="Replicate Mode: Hole-by-hole exam preparation"
             >
               <span>Replicate</span>
             </button>
 
             <button
               onClick={runCheckMyWiring}
-              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent lg:flex"
-              title="Check my wiring against the experiment reference netlist"
+              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] font-medium text-bench-ink hover:border-bench-accent 2xl:flex"
+              title="Compare your wiring against the reference netlist"
             >
               <ClipboardCheck className="h-3.5 w-3.5 text-bench-accent" />
-              <span className="hidden xl:inline">Check Wiring</span>
+              <span>Wiring Diff</span>
             </button>
 
             <button
               onClick={runCheckCircuit}
               className="flex items-center gap-1 rounded-sharp bg-bench-accent px-2.5 py-1.5 font-medium text-white hover:bg-bench-accent-hover"
-              title="Analyze connections, polarity, and topology against CBIT experiment"
+              title="Verify connections, polarity, and topology"
             >
               <CheckCircle2 className="h-3.5 w-3.5" />
               <span className="hidden lg:inline">Check</span>
@@ -234,29 +271,20 @@ export const TopBar: React.FC = () => {
 
             <button
               onClick={exportExamSheet}
-              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] text-bench-ink hover:border-bench-accent xl:flex"
-              title="Export printable CBIT Exam Sheet (HTML / Save as PDF)"
+              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel p-1.5 text-bench-ink hover:border-bench-accent 2xl:flex"
+              title="Export Printable Exam Sheet"
+              aria-label="Export Exam Sheet"
             >
               <FileSpreadsheet className="h-3.5 w-3.5 text-bench-accent" />
-              <span className="hidden 2xl:inline">Exam Sheet</span>
             </button>
 
             <button
               onClick={() => saveCircuitVersion(`Exp ${exp?.number ?? ''} (${new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })})`)}
-              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 text-[11px] text-bench-ink hover:border-bench-accent xl:flex"
-              title="Capture circuit version snapshot for A/B comparison"
+              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel p-1.5 text-bench-ink hover:border-bench-accent 2xl:flex"
+              title="Capture A/B Snapshot"
+              aria-label="Capture Snapshot"
             >
               <Camera className="h-3.5 w-3.5 text-bench-accent" />
-              <span>Snapshot</span>
-            </button>
-
-            <button
-              onClick={cycleFlow}
-              className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 font-mono text-[10px] text-bench-ink hover:border-bench-accent 2xl:flex"
-              title="Toggle Conventional vs Electron current flow animation"
-            >
-              <Zap className="h-3 w-3 text-bench-amber" />
-              {currentFlowMode === 'conventional' ? 'Conv' : currentFlowMode === 'electron' ? 'Elec' : 'Off'}
             </button>
 
             <div className="hidden items-center rounded-sharp border border-bench-border bg-bench-panel sm:flex">
@@ -297,17 +325,39 @@ export const TopBar: React.FC = () => {
             >
               <Trash className="h-3.5 w-3.5" />
             </button>
+
+            <button
+              onClick={() => setFocusedMode(!focusedMode)}
+              className={`hidden rounded-sharp border p-1.5 lg:inline-flex ${
+                focusedMode
+                  ? 'border-bench-accent bg-bench-accent-soft text-bench-accent'
+                  : 'border-bench-border text-bench-muted hover:text-bench-ink'
+              }`}
+              title={focusedMode ? 'Exit Focused 3D Workbench' : 'Focused 3D Workbench Mode'}
+              aria-label="Toggle Focused Mode"
+            >
+              {focusedMode ? <Minimize className="h-3.5 w-3.5" /> : <Maximize className="h-3.5 w-3.5" />}
+            </button>
           </>
         )}
 
         <button
+          onClick={onOpenShare}
+          className="hidden items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 font-medium text-bench-ink hover:border-bench-accent md:flex"
+          title="Share or Import Circuit Project"
+          aria-label="Share Circuit"
+        >
+          <Share2 className="h-3.5 w-3.5 text-bench-accent" />
+          <span className="hidden xl:inline">Share</span>
+        </button>
+
+        <button
           onClick={() => openTutorial(0)}
-          className="flex items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel px-2 py-1.5 font-medium text-bench-ink hover:border-bench-accent"
-          title="Open Step-by-Step Interactive Tutorial"
+          className="flex items-center gap-1 rounded-sharp border border-bench-border bg-bench-panel p-1.5 font-medium text-bench-ink hover:border-bench-accent"
+          title="Interactive Guide / Tutorial"
           aria-label="Open Tutorial"
         >
           <HelpCircle className="h-3.5 w-3.5 text-bench-accent" />
-          <span className="hidden lg:inline">Tutorial</span>
         </button>
 
         <button

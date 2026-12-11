@@ -1,5 +1,27 @@
 # Changelog — VoltBench (CBIT R-26 Basic Electronics Lab)
 
+## v2.1.0 — 3D-First Workbench, Circuit Studio, Live Diagnostics, Learn To Build & Graph Studio
+
+### 3D-First Default & Adaptive Rendering
+- Switched default landing mode to **3D Breadboard (`viewMode: '3d'`)** in light theme (`index.html`, `src/store/labStore.ts`), preserving instant switching to `Schem` and `2D`.
+- Added 4 quality tiers (**Low**, **Balanced** default, **High**, **Ultra**) with live FPS monitoring that automatically steps down quality if sustained frame rate drops below 22 fps, plus WebGL context-loss handling with one-click 2D/Schematic fallback.
+- Added incremental Three.js scene groups (`compGroup`, `wireGroup`, `overlayGroup`), **Focus Selected**, **Fit Board**, **Top / Front / Side / Reset** camera presets, touch pinch zoom/pan, and direct 3D drag-and-drop placement preview (green/red ghost).
+
+### Circuit Studio, Wire Editing & Validated Inspector
+- Added **Free Practice** empty-board entry in `LeftSidebar`, searchable Parts Catalogue with SVG symbol previews, pinouts, polarity badges, **Favourites**, **Recently Used**, **Duplicate**, **Copy/Paste (`Ctrl+C`/`Ctrl+V`)**, and **Focused 3D Mode**.
+- Expanded wire editing in both 3D and 2D: drag orange endpoint spheres to rewire holes cleanly, drag the teal midpoint handle to adjust `wire.controlPoints` visual arch without altering electrical nets, edit wire insulation colours/labels, duplicate wires, and keep connected wires & probes attached automatically when components move or rotate (`remapWiresAndProbesForMovedComponent`).
+- Expanded component Inspector with tolerance %, power rating W, capacitor voltage rating & ESR Ω, diode `Vf`, MOSFET `Vth`, op-amp open-loop gain `A_OL`, and live supply channel adjustment.
+
+### Live Diagnostics Engine, Learn To Build, Graph Studio & 5 New Features
+- **General-Purpose Live Problem Checker (`src/engine/diagnostics.ts`):** Continuously detects floating IC/component pins, disabled PSU, conflicting voltage sources, reversed electrolytic capacitors/LEDs, resistor over-wattage, invalid op-amp rails, BJT cutoff, and GND shorts—with click-to-focus and confirmation-gated suggested fixes.
+- **Learn To Build (`src/components/features/LearnToBuildView.tsx` & `SchematicView.tsx`):** Replaced card-only schematic with true IEC/IEEE vector symbols + orthogonal net lines, paired side-by-side with the 3D Breadboard in a 12-step interactive curriculum sequence.
+- **Graphing Studio & Advanced Graph Analyzer (`src/components/features/GraphStudioView.tsx`):** Solver-backed `V–I`, `V(t)`, `I(t)`, `Vin–Vout`, and Frequency Response plots with theoretical overlays, A/B pin comparison, Pause/Resume capture, dual cursors, linear regression (`Slope`, `R²`), parameter extraction, and CSV/SVG/PNG export.
+- **Circuit Copilot (`src/engine/copilot.ts`):** Deterministic Q&A assistant diagnosing zero outputs, LEDs, transistors, op-amps, graphs, and missing connections with equations and board pin highlights.
+- **Circuit Quest (`src/engine/quests.ts` & `src/components/features/CircuitQuestView.tsx`):** Graded Beginner–Advanced specification challenges with live criterion feedback.
+- **Live Electrical Heatmap (`Breadboard3D.tsx` & `BreadboardCanvas.tsx`):** Switchable `Voltage`, `Current`, `Power`, and `Connectivity` overlays.
+- **Shareable Circuit Projects (`src/engine/shareProject.ts` & `ShareProjectModal.tsx`):** Compressed `#project=` URL encoding, schema sanitization/validation, Read-Only preview banner, and Clone Into Workspace.
+- **Verification:** `npm run typecheck`, `npm test` (**63/63 passing** across 4 test suites), and `npm run build` pass cleanly.
+
 ## v2.0.0 — 3D Models, Strict GND Enforcement, Exam Replicate Mode & Hover Explanations
 
 ### Part 1 — Upgraded 3D Models & Quality Tiers
