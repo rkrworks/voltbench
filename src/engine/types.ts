@@ -2,7 +2,8 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 export type ViewMode = '2d' | 'schematic' | '3d';
 export type WorkMode = 'guided' | 'replicate' | 'independent' | 'challenge';
 export type CurrentFlowMode = 'off' | 'conventional' | 'electron';
-export type Quality3D = 'low' | 'standard' | 'high';
+export type Quality3D = 'low' | 'balanced' | 'high' | 'ultra';
+export type HeatmapMode = 'off' | 'voltage' | 'current' | 'power' | 'connectivity';
 
 export type ComponentCategory =
   | 'passive'
@@ -88,7 +89,11 @@ export interface ComponentProperties {
   resistance?: number; // Ohms
   maxResistance?: number; // Ohms for rheostat/pot
   wiper?: number; // 0..1
+  tolerance?: number; // % (e.g. 1, 5, 10)
+  powerRatingW?: number; // Watts (e.g. 0.25, 0.5, 1)
   capacitance?: number; // Farads
+  voltageRating?: number; // Max DC voltage rating (V)
+  esr?: number; // Equivalent series resistance (Ohms)
   inductance?: number; // Henries
   voltage?: number; // Volts (DC/Battery/Zener Vz)
   vz?: number; // Zener breakdown voltage (V)
@@ -96,6 +101,8 @@ export interface ComponentProperties {
   beta?: number; // BJT h_fe
   idss?: number; // JFET I_DSS (A)
   vp?: number; // JFET pinch-off voltage (negative V)
+  vth?: number; // MOSFET threshold voltage (V)
+  gain?: number; // Op-amp open-loop gain
   ledColor?: 'red' | 'green' | 'yellow' | 'blue' | 'white';
   closed?: boolean; // Switch / button state
   spdtThrow?: 'A' | 'B';
@@ -138,12 +145,20 @@ export type WireColor =
   | '#06b6d4' // Cyan
   | '#e2e8f0'; // White
 
+export interface WireRoutePoint {
+  /** Offsets in 3D world units or 2D SVG deltas added to the interpolated curve midpoint */
+  x: number;
+  y: number;
+  z?: number;
+}
+
 export interface Wire {
   id: string;
   from: HoleId;
   to: HoleId;
   color: WireColor;
   label?: string;
+  controlPoints?: WireRoutePoint[];
 }
 
 export type DmmMode =
@@ -440,4 +455,43 @@ export interface ComponentExplanation {
   power: number;
   region?: string;
   liveSummary: string;
+}
+
+export interface DiagnosticSuggestedFix {
+  label: string;
+  description: string;
+  kind:
+    | 'rotate_component'
+    | 'connect_gnd'
+    | 'remove_wire'
+    | 'enable_psu'
+    | 'move_component_free';
+  componentId?: string;
+  wireId?: string;
+  fromHole?: HoleId;
+  toHole?: HoleId;
+}
+
+export interface RichDiagnostic {
+  id: string;
+  severity: 'error' | 'warning' | 'info' | 'success';
+  title: string;
+  category: string;
+  componentId?: string;
+  pinId?: string;
+  holeIds?: HoleId[];
+  wireId?: string;
+  netNode?: number;
+  whyMatters: string;
+  evidence?: string;
+  suggestion: string;
+  certainty: 'high' | 'medium';
+  fix?: DiagnosticSuggestedFix;
+}
+
+export interface CircuitProjectMetadata {
+  title: string;
+  description: string;
+  author: string;
+  createdAt: string;
 }

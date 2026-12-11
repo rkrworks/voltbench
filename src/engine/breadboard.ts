@@ -723,3 +723,96 @@ export function buildBreadboardConnectivity(
     getConnectedHoles,
   };
 }
+
+/**
+ * Remaps wire endpoints and probes that terminate exclusively on the moved/rotated
+ * component's vertical breadboard pin strips so connected wires follow moved parts cleanly.
+ */
+export function remapWiresAndProbesForMovedComponent(
+  oldComp: PlacedComponent,
+  newComp: PlacedComponent,
+  allComponents: PlacedComponent[],
+  componentDefs: Record<string, ComponentDefinition>,
+  wires: Wire[],
+  dmm: DmmState,
+  scope: OscilloscopeState
+): { wires: Wire[]; dmm: DmmState; scope: OscilloscopeState } {
+  const def = componentDefs[oldComp.type];
+  if (!def) return { wires, dmm, scope };
+
+  const otherComponentStrips = new Set<string>();
+  for (const c of allComponents) {
+    if (c.id === oldComp.id) continue;
+    const cDef = componentDefs[c.type];
+    if (!cDef) continue;
+    const pins = getComponentPinHoles(c, cDef);
+    for (const h of Object.values(pins)) {
+      otherComponentStrips.add(getIntrinsicStripKey(h));
+    }
+  }
+
+  const oldPins = getComponentPinHoles(oldComp, def);
+  const newPins = getComponentPinHoles(newComp, def);
+  const stripToNewHole = new Map<string, HoleId>();
+  const newPinHolesSet = new Set(Object.values(newPins));
+
+  for (const pin of def.pins) {
+    const oH = oldPins[pin.id];
+    const nH = newPins[pin.id];
+    if (!oH || !nH) continue;
+    const oStrip = getIntrinsicStripKey(oH);
+    const nStrip = getIntrinsicStripKey(nH);
+    if (oStrip !== nStrip && !otherComponentStrips.has(oStrip)) {
+      stripToNewHole.set(oStrip, nH);
+    }
+  }
+
+  if (stripToNewHole.size === 0) return { wires, dmm, scope };
+
+  const usedHoles = new Set<HoleId>(newPinHolesSet);
+  const remapHole = (holeId: HoleId): HoleId => {
+    const strip = getIntrinsicStripKey(holeId);
+    const targetPinHole = stripToNewHole.get(strip);
+    if (!targetPinHole) return holeId;
+    const parsedOld = parseMainHoleId(holeId);
+    const parsedTarget = parseMainHoleId(targetPinHole);
+    if (!parsedTarget) return holeId;
+    const rowStart = parsedTarget.row < 5 ? 0 : 5;
+    // Try same relative row inside the 5-hole strip first, then any free row in the strip
+    const candidates: number[] = [];
+    if (parsedOld) {
+      candidates.push(rowStart + (parsedOld.row % 5));
+    }
+    for (let r = rowStart; r < rowStart + 5; r++) {
+      if (!candidates.includes(r)) candidates.push(r);
+    }
+    for (const r of candidates) {
+      const h = makeMainHoleId(parsedTarget.col, r);
+      if (!usedHoles.has(h)) {
+        usedHoles.add(h);
+        return h;
+      }
+    }
+    return makeMainHoleId(parsedTarget.col, parsedTarget.row);
+  };
+
+  const nextWires = wires.map((w) => {
+    const nextFrom = remapHole(w.from);
+    const nextTo = remapHole(w.to);
+    if (nextFrom === w.from && nextTo === w.to) return w;
+    return { ...w, from: nextFrom, to: nextTo };
+  });
+
+  const nextDmm: DmmState = {
+    ...dmm,
+    redProbe: dmm.redProbe ? remapHole(dmm.redProbe) : null,
+    blackProbe: dmm.blackProbe ? remapHole(dmm.blackProbe) : null,
+  };
+  const nextScope: OscilloscopeState = {
+    ...scope,
+    ch1Probe: scope.ch1Probe ? remapHole(scope.ch1Probe) : null,
+    ch2Probe: scope.ch2Probe ? remapHole(scope.ch2Probe) : null,
+  };
+
+  return { wires: nextWires, dmm: nextDmm, scope: nextScope };
+}

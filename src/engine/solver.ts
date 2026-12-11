@@ -591,8 +591,10 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
             break;
           }
           const cap = comp.props.capacitance ?? 1e-6;
+          const esr = Math.max(0, comp.props.esr ?? 0);
           if (dtSec !== null && dtSec > 0) {
-            const geq = cap / dtSec;
+            const geqIdeal = cap / dtSec;
+            const geq = esr > 1e-6 ? 1 / (esr + 1 / Math.max(1e-12, geqIdeal)) : geqIdeal;
             const vPrev = transientState?.capVoltages.get(comp.id) ?? 0;
             const ieq = geq * vPrev;
             stampConductance(A, pA, pB, geq);
@@ -647,7 +649,10 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           }
           const vd = getV(nA) - getV(nK);
           let is = 2e-12;
-          let nFactor = 1.25;
+          let nFactor =
+            comp.type === 'diode_si' && comp.props.vf && Math.abs(comp.props.vf - 0.7) > 0.02
+              ? Math.max(0.5, comp.props.vf / (VT * Math.log(0.01 / is)))
+              : 1.25;
           let vz: number | undefined = undefined;
           if (comp.type === 'diode_zener') {
             vz = comp.props.vz ?? 4.7;
@@ -774,7 +779,8 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
           }
           const vgs = getV(nG) - getV(nS);
           const vds = getV(nD) - getV(nS);
-          const { id, gm, gds } = evalMosfetChannel(vgs, vds);
+          const vth = comp.props.vth ?? 2.0;
+          const { id, gm, gds } = evalMosfetChannel(vgs, vds, vth);
 
           stampConductance(A, nD, nS, gds);
           if (nD > 0 && nG > 0) A[nD - 1][nG - 1] += gm;
@@ -815,7 +821,7 @@ function solveCircuitStep(input: SolveStepInput): SolveStepOutput {
             const vSatHi = vPosRail - 1.5;
             const vSatLo = comp.type === 'opamp_358' ? vNegRail + 0.05 : vNegRail + 1.5;
             const vMid = 0.5 * (vSatHi + vSatLo);
-            const aol = 50000;
+            const aol = Math.max(100, Math.min(200000, comp.props.gain ?? 50000));
             const rout = 75;
             const gout = 1 / rout;
             const kneeBand = 0.25;
@@ -1857,7 +1863,7 @@ export function runCircuitSimulation(params: {
         id = vds / 0.2;
         region = 'Fault (Short)';
       } else {
-        const resM = evalMosfetChannel(vgs, vds);
+        const resM = evalMosfetChannel(vgs, vds, comp.props.vth ?? 2.0);
         id = resM.id;
         region = resM.region;
       }

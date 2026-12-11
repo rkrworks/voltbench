@@ -9,6 +9,7 @@ import {
   computeTidyLayout,
   findComponentOverlap,
   findNearestFreePlacement,
+  remapWiresAndProbesForMovedComponent,
 } from '../engine/breadboard';
 import {
   buildConnectionGuide,
@@ -17,6 +18,8 @@ import {
 } from '../engine/connectionGuide';
 import { generateExamSheetHtml } from '../engine/examSheet';
 import { validateWireConnection } from '../engine/gnd';
+import { analyzeCircuitDiagnostics } from '../engine/diagnostics';
+import { decodeProjectFromToken, SharedProjectPayload } from '../engine/shareProject';
 import {
   ActiveFaultSession,
   buildFaultPreset,
@@ -37,12 +40,15 @@ import {
 } from '../engine/progress';
 import { getLdrResistance, runCircuitSimulation } from '../engine/solver';
 import {
+  CircuitProjectMetadata,
   ComponentProperties,
   ComponentType,
   CurrentFlowMode,
+  DiagnosticSuggestedFix,
   DmmState,
   ExperimentPreset,
   FunctionGeneratorState,
+  HeatmapMode,
   HoleId,
   MyRioState,
   NetlistDiff,
@@ -51,11 +57,13 @@ import {
   PlacedComponent,
   PowerSupplyState,
   Quality3D,
+  RichDiagnostic,
   SimulationResult,
   ThemeMode,
   ViewMode,
   Wire,
   WireColor,
+  WireRoutePoint,
   WorkMode,
 } from '../engine/types';
 import { CHALLENGES, VerificationReport, verifyExperimentCircuit } from '../engine/verifier';
@@ -75,6 +83,9 @@ export type ActiveTool =
 
 export type WorkspaceView =
   | 'bench'
+  | 'learntobuild'
+  | 'graphs'
+  | 'quests'
   | 'notebook'
   | 'faultlab'
   | 'explorer'
@@ -104,6 +115,8 @@ export interface ToastItem {
 interface CircuitSnapshot {
   components: PlacedComponent[];
   wires: Wire[];
+  dmm?: DmmState;
+  scope?: OscilloscopeState;
 }
 
 export interface ActiveExamSession {
@@ -172,9 +185,39 @@ const STORAGE_CHALLENGES_KEY = 'voltbench_completed_challenges_v1';
 const STORAGE_PANELS_KEY = 'voltbench_panel_sizes_v1';
 const STORAGE_QUALITY3D_KEY = 'voltbench_quality3d_v1';
 const STORAGE_TUTORIAL_SEEN_KEY = 'voltbench_tutorial_seen_v1';
+const STORAGE_RECENTS_KEY = 'voltbench_recent_components_v1';
+const STORAGE_FAVORITES_KEY = 'voltbench_favorite_components_v1';
+const STORAGE_QUESTS_KEY = 'voltbench_completed_quests_v1';
+const STORAGE_AUTOSAVE_KEY = 'voltbench_autosave_v1';
+
+interface AutosaveDraft {
+  savedAt: string;
+  experimentId: string;
+  workMode: WorkMode;
+  components: PlacedComponent[];
+  wires: Wire[];
+  psu: PowerSupplyState;
+  fg: FunctionGeneratorState;
+  dmm: DmmState;
+  scope: OscilloscopeState;
+}
+
+function loadUrlSharedProject(): SharedProjectPayload | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const hash = window.location.hash;
+    if (hash && hash.includes('project=')) {
+      return decodeProjectFromToken(hash);
+    }
+  } catch {
+    // ignore malformed URL hash
+  }
+  return null;
+}
 
 function shouldAutoOpenTutorial(): boolean {
   if (typeof window === 'undefined') return false;
+  if (window.location.hash && window.location.hash.includes('project=')) return false;
   try {
     return localStorage.getItem(STORAGE_TUTORIAL_SEEN_KEY) !== 'true';
   } catch {
@@ -185,8 +228,9 @@ function shouldAutoOpenTutorial(): boolean {
 function loadSavedQuality3D(): Quality3D {
   try {
     if (typeof localStorage === 'undefined') return detectDefaultQuality3D();
-    const q = localStorage.getItem(STORAGE_QUALITY3D_KEY) as Quality3D | null;
-    if (q === 'low' || q === 'standard' || q === 'high') return q;
+    const q = localStorage.getItem(STORAGE_QUALITY3D_KEY);
+    if (q === 'standard') return 'balanced';
+    if (q === 'low' || q === 'balanced' || q === 'high' || q === 'ultra') return q;
   } catch {
     // ignore storage errors
   }
@@ -317,7 +361,7 @@ interface LabState {
   bottomPanelOpen: boolean;
   panelSizes: { leftWidth: number; rightWidth: number; bottomHeight: number };
   leftTab: 'experiments' | 'components' | 'saved';
-  rightTab: 'instruments' | 'inspector' | 'manual';
+  rightTab: 'instruments' | 'inspector' | 'diagnostics' | 'manual';
   bottomTab: 'observations' | 'graphs' | 'console';
   commandPaletteOpen: boolean;
   learnModeOpen: boolean;
@@ -357,6 +401,24 @@ interface LabState {
   // Simulation & Verification
   simulation: SimulationResult;
   verification: VerificationReport | null;
+  diagnostics: RichDiagnostic[];
+  heatmapMode: HeatmapMode;
+  focusedMode: boolean;
+  cameraCommand: { type: 'fit' | 'focus' | 'top' | 'front' | 'side' | 'reset'; seq: number } | null;
+
+  // Circuit Studio Catalog, Multi-select, Clipboard, Wire Routing & Sharing
+  selectedComponentIds: string[];
+  recentComponents: ComponentType[];
+  favoriteComponents: ComponentType[];
+  draggedCatalogType: ComponentType | null;
+  clipboardComponent: Omit<PlacedComponent, 'id' | 'label'> | null;
+  wireDragSession: { wireId: string; snapshot: CircuitSnapshot } | null;
+  copilotHighlightComponentIds: string[];
+  copilotHighlightHoles: HoleId[];
+  completedQuests: string[];
+  projectMetadata: CircuitProjectMetadata;
+  sharedPreviewProject: SharedProjectPayload | null;
+  autosaveDraft: AutosaveDraft | null;
 
   // Part 1 & 3: 3D Quality, Exploded View, Replicate Mode & Check My Wiring
   quality3D: Quality3D;
@@ -400,7 +462,7 @@ interface LabState {
   setBottomPanelOpen: (v: boolean) => void;
   setPanelSizes: (patch: Partial<{ leftWidth: number; rightWidth: number; bottomHeight: number }>) => void;
   setLeftTab: (t: 'experiments' | 'components' | 'saved') => void;
-  setRightTab: (t: 'instruments' | 'inspector' | 'manual') => void;
+  setRightTab: (t: 'instruments' | 'inspector' | 'diagnostics' | 'manual') => void;
   setBottomTab: (t: 'observations' | 'graphs' | 'console') => void;
   setCommandPaletteOpen: (v: boolean) => void;
   setLearnModeOpen: (v: boolean) => void;
@@ -418,7 +480,16 @@ interface LabState {
   setWireColor: (color: WireColor) => void;
   setHoveredHole: (hole: HoleId | null) => void;
   selectComponent: (id: string | null) => void;
+  toggleMultiSelectComponent: (id: string) => void;
+  clearMultiSelect: () => void;
   selectWire: (id: string | null) => void;
+  startFreePractice: () => void;
+  toggleFavoriteComponent: (type: ComponentType) => void;
+  setDraggedCatalogType: (t: ComponentType | null) => void;
+  setHeatmapMode: (m: HeatmapMode) => void;
+  setFocusedMode: (v: boolean) => void;
+  triggerCameraCommand: (type: 'fit' | 'focus' | 'top' | 'front' | 'side' | 'reset') => void;
+  setCopilotHighlights: (compIds: string[], holes: HoleId[]) => void;
 
   addComponent: (
     type: ComponentType,
@@ -426,6 +497,9 @@ interface LabState {
     row: number,
     findFreeIfOccupied?: boolean
   ) => PlacedComponent | null;
+  duplicateComponent: (id: string) => PlacedComponent | null;
+  copySelectedComponent: () => void;
+  pasteComponent: (col?: number, row?: number) => PlacedComponent | null;
   beginComponentDrag: (componentId?: string) => void;
   moveComponent: (id: string, col: number, row: number, skipHistory?: boolean) => boolean;
   commitComponentDrag: () => void;
@@ -436,8 +510,24 @@ interface LabState {
   removeComponent: (id: string) => void;
 
   handleHoleClick: (hole: HoleId) => void;
+  addWire: (from: HoleId, to: HoleId, color?: WireColor, label?: string) => Wire | null;
+  moveWireEndpoint: (wireId: string, end: 'from' | 'to', newHole: HoleId) => boolean;
+  beginWireRouteDrag: (wireId: string) => void;
+  updateWireRoute: (wireId: string, controlPoints: WireRoutePoint[], skipHistory?: boolean) => void;
+  commitWireRouteDrag: () => void;
+  cancelWireRouteDrag: () => void;
+  updateWireProps: (wireId: string, patch: { color?: WireColor; label?: string }) => void;
+  duplicateWire: (wireId: string) => Wire | null;
   cancelWire: () => void;
   removeWire: (id: string) => void;
+  applyDiagnosticFix: (fix: DiagnosticSuggestedFix) => void;
+  recordQuestCompletion: (questId: string) => void;
+  updateProjectMetadata: (patch: Partial<CircuitProjectMetadata>) => void;
+  cloneSharedPreview: () => void;
+  dismissSharedPreview: () => void;
+  openSharedPreview: (payload: SharedProjectPayload) => void;
+  restoreAutosaveDraft: () => void;
+  discardAutosaveDraft: () => void;
 
   undo: () => void;
   redo: () => void;
@@ -551,8 +641,56 @@ export const useLabStore = create<LabState>((set, get) => {
     const snap: CircuitSnapshot = overrideSnap ?? {
       components: JSON.parse(JSON.stringify(s.components)),
       wires: JSON.parse(JSON.stringify(s.wires)),
+      dmm: JSON.parse(JSON.stringify(s.dmm)),
+      scope: JSON.parse(JSON.stringify(s.scope)),
     };
     return [...s.past.slice(-29), snap];
+  };
+
+  const computeDiagnostics = (
+    components: PlacedComponent[],
+    wires: Wire[],
+    psu: PowerSupplyState,
+    sim: SimulationResult,
+    workMode?: WorkMode,
+    experimentId?: string
+  ): RichDiagnostic[] =>
+    analyzeCircuitDiagnostics({
+      components,
+      wires,
+      psu,
+      sim,
+      workMode: workMode ?? get?.()?.workMode ?? 'guided',
+      experimentId: experimentId ?? get?.()?.activeExperimentId,
+    });
+
+  const persistAutosave = (
+    components: PlacedComponent[],
+    wires: Wire[],
+    psu: PowerSupplyState,
+    fg: FunctionGeneratorState,
+    dmm: DmmState,
+    scope: OscilloscopeState
+  ) => {
+    if (typeof window === 'undefined') return;
+    const s = get?.();
+    if (!s || s.activeFaultSession || s.activeExam) return;
+    const draft: AutosaveDraft = {
+      savedAt: new Date().toISOString(),
+      experimentId: s.activeExperimentId,
+      workMode: s.workMode,
+      components,
+      wires,
+      psu,
+      fg,
+      dmm,
+      scope,
+    };
+    try {
+      localStorage.setItem(STORAGE_AUTOSAVE_KEY, JSON.stringify(draft));
+    } catch {
+      // ignore storage quota
+    }
   };
 
   const buildCircuitPatch = (
@@ -562,13 +700,21 @@ export const useLabStore = create<LabState>((set, get) => {
     fg: FunctionGeneratorState,
     dmm: DmmState,
     scope: OscilloscopeState,
-    myrio: MyRioState
-  ) => ({
-    components,
-    wires,
-    occupancyIndex: buildOccupancyIndex(components, COMPONENT_LIBRARY),
-    simulation: recompute(components, wires, psu, fg, dmm, scope, myrio),
-  });
+    myrio: MyRioState,
+    workModeOverride?: WorkMode,
+    expIdOverride?: string
+  ) => {
+    const simulation = recompute(components, wires, psu, fg, dmm, scope, myrio);
+    const diagnostics = computeDiagnostics(components, wires, psu, simulation, workModeOverride, expIdOverride);
+    persistAutosave(components, wires, psu, fg, dmm, scope);
+    return {
+      components,
+      wires,
+      occupancyIndex: buildOccupancyIndex(components, COMPONENT_LIBRARY),
+      simulation,
+      diagnostics,
+    };
+  };
 
   const persistProgress = (nextProgress: StudentProgressState) => {
     set({ progress: nextProgress });
@@ -594,7 +740,7 @@ export const useLabStore = create<LabState>((set, get) => {
   return {
     theme: loadSavedTheme(),
     workspaceView: 'bench',
-    viewMode: '2d',
+    viewMode: '3d',
     workMode: 'guided',
     currentFlowMode: 'conventional',
     leftSidebarOpen: typeof window !== 'undefined' ? window.innerWidth >= 1024 : true,
@@ -636,6 +782,34 @@ export const useLabStore = create<LabState>((set, get) => {
     ...initInst,
     simulation: initSim,
     verification: null,
+    diagnostics: analyzeCircuitDiagnostics({
+      components: INITIAL_EXP.preset.components,
+      wires: INITIAL_EXP.preset.wires,
+      psu: initInst.psu,
+      sim: initSim,
+      workMode: 'guided',
+      experimentId: INITIAL_EXP.id,
+    }),
+    heatmapMode: 'off',
+    focusedMode: false,
+    cameraCommand: null,
+    selectedComponentIds: [],
+    recentComponents: safeLoadJson<ComponentType[]>(STORAGE_RECENTS_KEY, ['resistor', 'led', 'dc_supply_tap', 'ground']),
+    favoriteComponents: safeLoadJson<ComponentType[]>(STORAGE_FAVORITES_KEY, ['resistor', 'capacitor_ceramic', 'diode_si', 'bjt_npn', 'opamp_741']),
+    draggedCatalogType: null,
+    clipboardComponent: null,
+    wireDragSession: null,
+    copilotHighlightComponentIds: [],
+    copilotHighlightHoles: [],
+    completedQuests: safeLoadJson<string[]>(STORAGE_QUESTS_KEY, []),
+    projectMetadata: {
+      title: `Exp ${INITIAL_EXP.number}: ${INITIAL_EXP.shortTitle}`,
+      description: INITIAL_EXP.aim,
+      author: 'CBIT ECE Student',
+      createdAt: new Date().toISOString(),
+    },
+    sharedPreviewProject: loadUrlSharedProject(),
+    autosaveDraft: safeLoadJson<AutosaveDraft | null>(STORAGE_AUTOSAVE_KEY, null),
     quality3D: loadSavedQuality3D(),
     exploded3D: false,
     replicateStepIndex: 0,
@@ -826,10 +1000,78 @@ export const useLabStore = create<LabState>((set, get) => {
     selectComponent: (id) =>
       set((s) => ({
         selectedComponentId: id,
+        selectedComponentIds: id ? [id] : [],
         selectedWireId: null,
         rightTab: id ? 'inspector' : s.rightTab,
       })),
-    selectWire: (id) => set({ selectedWireId: id, selectedComponentId: null }),
+    toggleMultiSelectComponent: (id) =>
+      set((s) => {
+        const exists = s.selectedComponentIds.includes(id);
+        const nextIds = exists
+          ? s.selectedComponentIds.filter((x) => x !== id)
+          : [...s.selectedComponentIds, id];
+        return {
+          selectedComponentIds: nextIds,
+          selectedComponentId: nextIds[nextIds.length - 1] ?? null,
+          selectedWireId: null,
+        };
+      }),
+    clearMultiSelect: () => set({ selectedComponentIds: [], selectedComponentId: null }),
+    selectWire: (id) =>
+      set((s) => ({
+        selectedWireId: id,
+        selectedComponentId: null,
+        selectedComponentIds: [],
+        rightTab: id ? 'inspector' : s.rightTab,
+      })),
+    setHeatmapMode: (heatmapMode) => set({ heatmapMode }),
+    setFocusedMode: (focusedMode) =>
+      set((s) => ({
+        focusedMode,
+        leftSidebarOpen: focusedMode ? false : s.leftSidebarOpen,
+        bottomPanelOpen: focusedMode ? false : s.bottomPanelOpen,
+      })),
+    triggerCameraCommand: (type) =>
+      set((s) => ({ cameraCommand: { type, seq: (s.cameraCommand?.seq ?? 0) + 1 } })),
+    setCopilotHighlights: (copilotHighlightComponentIds, copilotHighlightHoles) =>
+      set({ copilotHighlightComponentIds, copilotHighlightHoles }),
+    toggleFavoriteComponent: (type) => {
+      const s = get();
+      const next = s.favoriteComponents.includes(type)
+        ? s.favoriteComponents.filter((t) => t !== type)
+        : [type, ...s.favoriteComponents];
+      safeSaveJson(STORAGE_FAVORITES_KEY, next);
+      set({ favoriteComponents: next });
+    },
+    setDraggedCatalogType: (draggedCatalogType) => set({ draggedCatalogType }),
+    startFreePractice: () => {
+      const s = get();
+      if (s.activeExam && !s.activeExam.result) {
+        s.pushToast('warning', 'Finish or exit Practical Exam before entering Free Practice.');
+        return;
+      }
+      const past = pushHistory();
+      const circuitPatch = buildCircuitPatch([], [], s.psu, s.fg, s.dmm, s.scope, s.myrio, 'independent', s.activeExperimentId);
+      set({
+        past,
+        future: [],
+        dragSession: null,
+        wireDragSession: null,
+        workspaceView: 'bench',
+        workMode: 'independent',
+        activeChallengeId: null,
+        activeFaultSession: null,
+        selectedComponentId: null,
+        selectedComponentIds: [],
+        selectedWireId: null,
+        pendingWireStart: null,
+        verification: null,
+        leftTab: 'components',
+        leftSidebarOpen: true,
+        ...circuitPatch,
+      });
+      s.pushToast('info', 'Circuit Studio Free Practice opened with a clean blank breadboard.');
+    },
 
     addComponent: (type, col, row, findFreeIfOccupied = false) => {
       const s = get();
@@ -875,16 +1117,72 @@ export const useLabStore = create<LabState>((set, get) => {
         props: { ...def.defaultProps },
       };
       const components = [...s.components, newComp];
+      const nextRecents = [type, ...s.recentComponents.filter((t) => t !== type)].slice(0, 8);
+      safeSaveJson(STORAGE_RECENTS_KEY, nextRecents);
       const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
       set({
         past,
         future: [],
         selectedComponentId: newComp.id,
+        selectedComponentIds: [newComp.id],
+        recentComponents: nextRecents,
         rightTab: s.workMode === 'replicate' ? 'manual' : 'inspector',
         ...circuitPatch,
       });
       checkReplicateProgress(components, s.wires);
       return newComp;
+    },
+
+    duplicateComponent: (id) => {
+      const s = get();
+      const src = s.components.find((c) => c.id === id);
+      if (!src) return null;
+      const copy = s.addComponent(src.type, src.col + 2, src.row, true);
+      if (copy) {
+        const components = get().components.map((c) =>
+          c.id === copy.id ? { ...c, rotation: src.rotation, props: { ...src.props } } : c
+        );
+        const circuitPatch = buildCircuitPatch(components, get().wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+        set({ ...circuitPatch, selectedComponentId: copy.id, selectedComponentIds: [copy.id] });
+      }
+      return copy;
+    },
+
+    copySelectedComponent: () => {
+      const s = get();
+      const src = s.components.find((c) => c.id === s.selectedComponentId);
+      if (!src) return;
+      set({
+        clipboardComponent: {
+          type: src.type,
+          col: src.col,
+          row: src.row,
+          rotation: src.rotation,
+          props: JSON.parse(JSON.stringify(src.props)),
+        },
+      });
+      s.pushToast('info', `Copied ${src.label} to clipboard (Ctrl+V to paste).`);
+    },
+
+    pasteComponent: (col, row) => {
+      const s = get();
+      if (!s.clipboardComponent) return null;
+      const pasted = s.addComponent(
+        s.clipboardComponent.type,
+        col ?? s.clipboardComponent.col + 2,
+        row ?? s.clipboardComponent.row,
+        true
+      );
+      if (pasted) {
+        const components = get().components.map((c) =>
+          c.id === pasted.id
+            ? { ...c, props: JSON.parse(JSON.stringify(s.clipboardComponent!.props)) }
+            : c
+        );
+        const circuitPatch = buildCircuitPatch(components, get().wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+        set({ ...circuitPatch });
+      }
+      return pasted;
     },
 
     beginComponentDrag: (componentId) => {
@@ -922,12 +1220,28 @@ export const useLabStore = create<LabState>((set, get) => {
       const inGroupedDrag = skipHistory || s.dragSession !== null;
       const past = inGroupedDrag ? s.past : pushHistory();
       const future = inGroupedDrag ? s.future : [];
-      const components = s.components.map((c) =>
-        c.id === id ? { ...c, col: clamped.col, row: clamped.row } : c
+      const newComp = { ...target, col: clamped.col, row: clamped.row };
+      const components = s.components.map((c) => (c.id === id ? newComp : c));
+      const remapped = remapWiresAndProbesForMovedComponent(
+        target,
+        newComp,
+        s.components,
+        COMPONENT_LIBRARY,
+        s.wires,
+        s.dmm,
+        s.scope
       );
-      const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-      set({ past, future, ...circuitPatch });
-      checkReplicateProgress(components, s.wires);
+      const circuitPatch = buildCircuitPatch(
+        components,
+        remapped.wires,
+        s.psu,
+        s.fg,
+        remapped.dmm,
+        remapped.scope,
+        s.myrio
+      );
+      set({ past, future, dmm: remapped.dmm, scope: remapped.scope, ...circuitPatch });
+      checkReplicateProgress(components, remapped.wires);
       return true;
     },
 
@@ -988,11 +1302,27 @@ export const useLabStore = create<LabState>((set, get) => {
         );
         if (!conflict) {
           const past = pushHistory();
-          const components = s.components.map((c) =>
-            c.id === id ? { ...c, rotation: nextRot, col: clamped.col, row: clamped.row } : c
+          const newComp = { ...target, rotation: nextRot, col: clamped.col, row: clamped.row };
+          const components = s.components.map((c) => (c.id === id ? newComp : c));
+          const remapped = remapWiresAndProbesForMovedComponent(
+            target,
+            newComp,
+            s.components,
+            COMPONENT_LIBRARY,
+            s.wires,
+            s.dmm,
+            s.scope
           );
-          const circuitPatch = buildCircuitPatch(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-          set({ past, future: [], ...circuitPatch });
+          const circuitPatch = buildCircuitPatch(
+            components,
+            remapped.wires,
+            s.psu,
+            s.fg,
+            remapped.dmm,
+            remapped.scope,
+            s.myrio
+          );
+          set({ past, future: [], dmm: remapped.dmm, scope: remapped.scope, ...circuitPatch });
           return true;
         }
       }
@@ -1027,11 +1357,14 @@ export const useLabStore = create<LabState>((set, get) => {
 
     updateComponentProps: (id, patch) => {
       const s = get();
+      const past = pushHistory();
       const components = s.components.map((c) =>
         c.id === id ? { ...c, props: { ...c.props, ...patch } } : c
       );
       const simulation = recompute(components, s.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-      set({ components, simulation });
+      const diagnostics = computeDiagnostics(components, s.wires, s.psu, simulation);
+      persistAutosave(components, s.wires, s.psu, s.fg, s.dmm, s.scope);
+      set({ past, future: [], components, simulation, diagnostics });
     },
 
     removeComponent: (id) => {
@@ -1061,30 +1394,34 @@ export const useLabStore = create<LabState>((set, get) => {
           : {};
 
       if (s.activeTool === 'probe_red') {
+        const past = pushHistory();
         const dmm = { ...s.dmm, redProbe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
-        set({ dmm, simulation, activeTool: 'select', ...bumpFaultMeasure() });
+        set({ past, future: [], dmm, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'DMM Red (+) probe placed.');
         return;
       }
       if (s.activeTool === 'probe_black') {
+        const past = pushHistory();
         const dmm = { ...s.dmm, blackProbe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, dmm, s.scope, s.myrio);
-        set({ dmm, simulation, activeTool: 'select', ...bumpFaultMeasure() });
+        set({ past, future: [], dmm, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'DMM Black (−) probe placed.');
         return;
       }
       if (s.activeTool === 'scope_ch1') {
+        const past = pushHistory();
         const scope = { ...s.scope, enabled: true, ch1Probe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
-        set({ scope, simulation, activeTool: 'select', ...bumpFaultMeasure() });
+        set({ past, future: [], scope, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'CRO CH1 probe attached.');
         return;
       }
       if (s.activeTool === 'scope_ch2') {
+        const past = pushHistory();
         const scope = { ...s.scope, enabled: true, ch2Probe: hole };
         const simulation = recompute(s.components, s.wires, s.psu, s.fg, s.dmm, scope, s.myrio);
-        set({ scope, simulation, activeTool: 'select', ...bumpFaultMeasure() });
+        set({ past, future: [], scope, simulation, activeTool: 'select', ...bumpFaultMeasure() });
         s.pushToast('info', 'CRO CH2 probe attached.');
         return;
       }
@@ -1095,34 +1432,149 @@ export const useLabStore = create<LabState>((set, get) => {
         } else if (s.pendingWireStart === hole) {
           set({ pendingWireStart: null });
         } else {
-          const validation = validateWireConnection(
-            s.pendingWireStart,
-            hole,
-            s.wireColor,
-            s.components,
-            s.wires
-          );
-          if (!validation.allowed) {
-            set({ pendingWireStart: null });
-            s.pushToast('error', validation.errorMessage ?? 'Invalid GND connection.');
-            return;
-          }
-          if (validation.colorNotice) {
-            s.pushToast('info', validation.colorNotice);
-          }
-          const past = pushHistory();
-          const newWire: Wire = {
-            id: uid('w'),
-            from: s.pendingWireStart,
-            to: hole,
-            color: validation.enforcedColor,
-          };
-          const wires = [...s.wires, newWire];
-          const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
-          set({ past, future: [], wires, pendingWireStart: null, simulation });
-          checkReplicateProgress(s.components, wires);
+          s.addWire(s.pendingWireStart, hole, s.wireColor);
+          set({ pendingWireStart: null });
         }
       }
+    },
+
+    addWire: (from, to, color, label) => {
+      const s = get();
+      if (from === to) return null;
+      const validation = validateWireConnection(
+        from,
+        to,
+        color ?? s.wireColor,
+        s.components,
+        s.wires
+      );
+      if (!validation.allowed) {
+        s.pushToast('error', validation.errorMessage ?? 'Invalid GND connection.');
+        return null;
+      }
+      if (validation.colorNotice) {
+        s.pushToast('info', validation.colorNotice);
+      }
+      const past = pushHistory();
+      const newWire: Wire = {
+        id: uid('w'),
+        from,
+        to,
+        color: validation.enforcedColor,
+        ...(label ? { label } : {}),
+      };
+      const wires = [...s.wires, newWire];
+      const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const diagnostics = computeDiagnostics(s.components, wires, s.psu, simulation);
+      persistAutosave(s.components, wires, s.psu, s.fg, s.dmm, s.scope);
+      set({ past, future: [], wires, pendingWireStart: null, simulation, diagnostics, selectedWireId: newWire.id, selectedComponentId: null });
+      checkReplicateProgress(s.components, wires);
+      return newWire;
+    },
+
+    moveWireEndpoint: (wireId, end, newHole) => {
+      const s = get();
+      const target = s.wires.find((w) => w.id === wireId);
+      if (!target) return false;
+      const nextFrom = end === 'from' ? newHole : target.from;
+      const nextTo = end === 'to' ? newHole : target.to;
+      if (nextFrom === nextTo) return false;
+      if (target.from === nextFrom && target.to === nextTo) return true;
+      const validation = validateWireConnection(nextFrom, nextTo, target.color, s.components, s.wires.filter((w) => w.id !== wireId));
+      if (!validation.allowed) {
+        s.pushToast('error', validation.errorMessage ?? 'Cannot terminate non-ground wire onto a GND hole.');
+        return false;
+      }
+      const past = pushHistory();
+      const wires = s.wires.map((w) =>
+        w.id === wireId ? { ...w, from: nextFrom, to: nextTo, color: validation.enforcedColor } : w
+      );
+      const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const diagnostics = computeDiagnostics(s.components, wires, s.psu, simulation);
+      persistAutosave(s.components, wires, s.psu, s.fg, s.dmm, s.scope);
+      set({ past, future: [], wires, simulation, diagnostics });
+      checkReplicateProgress(s.components, wires);
+      return true;
+    },
+
+    beginWireRouteDrag: (wireId) => {
+      const s = get();
+      if (s.wireDragSession) return;
+      set({
+        wireDragSession: {
+          wireId,
+          snapshot: {
+            components: JSON.parse(JSON.stringify(s.components)),
+            wires: JSON.parse(JSON.stringify(s.wires)),
+          },
+        },
+      });
+    },
+
+    updateWireRoute: (wireId, controlPoints, skipHistory = false) => {
+      const s = get();
+      const inGrouped = skipHistory || s.wireDragSession !== null;
+      const past = inGrouped ? s.past : pushHistory();
+      const future = inGrouped ? s.future : [];
+      const wires = s.wires.map((w) =>
+        w.id === wireId ? { ...w, controlPoints: controlPoints.length > 0 ? controlPoints : undefined } : w
+      );
+      persistAutosave(s.components, wires, s.psu, s.fg, s.dmm, s.scope);
+      // Note: visual routing does NOT change electrical endpoints, so no MNA recompute is required!
+      set({ past, future, wires });
+    },
+
+    commitWireRouteDrag: () => {
+      const s = get();
+      if (!s.wireDragSession) return;
+      const { snapshot, wireId } = s.wireDragSession;
+      const before = snapshot.wires.find((w) => w.id === wireId);
+      const after = s.wires.find((w) => w.id === wireId);
+      const changed = JSON.stringify(before?.controlPoints ?? null) !== JSON.stringify(after?.controlPoints ?? null);
+      if (changed) {
+        set({ past: pushHistory(snapshot), future: [], wireDragSession: null });
+      } else {
+        set({ wireDragSession: null });
+      }
+    },
+
+    cancelWireRouteDrag: () => {
+      const s = get();
+      if (!s.wireDragSession) return;
+      set({ wires: s.wireDragSession.snapshot.wires, wireDragSession: null });
+    },
+
+    updateWireProps: (wireId, patch) => {
+      const s = get();
+      const target = s.wires.find((w) => w.id === wireId);
+      if (!target) return;
+      let nextColor = patch.color ?? target.color;
+      if (patch.color) {
+        const validation = validateWireConnection(target.from, target.to, patch.color, s.components, s.wires.filter((w) => w.id !== wireId));
+        if (validation.colorNotice) {
+          s.pushToast('info', validation.colorNotice);
+        }
+        nextColor = validation.enforcedColor;
+      }
+      const past = pushHistory();
+      const wires = s.wires.map((w) =>
+        w.id === wireId
+          ? {
+              ...w,
+              color: nextColor,
+              label: patch.label !== undefined ? (patch.label.trim() || undefined) : w.label,
+            }
+          : w
+      );
+      persistAutosave(s.components, wires, s.psu, s.fg, s.dmm, s.scope);
+      set({ past, future: [], wires });
+    },
+
+    duplicateWire: (wireId) => {
+      const s = get();
+      const src = s.wires.find((w) => w.id === wireId);
+      if (!src) return null;
+      return s.addWire(src.from, src.to, src.color, src.label ? `${src.label} (copy)` : undefined);
     },
 
     cancelWire: () => set({ pendingWireStart: null }),
@@ -1132,13 +1584,105 @@ export const useLabStore = create<LabState>((set, get) => {
       const past = pushHistory();
       const wires = s.wires.filter((w) => w.id !== id);
       const simulation = recompute(s.components, wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const diagnostics = computeDiagnostics(s.components, wires, s.psu, simulation);
+      persistAutosave(s.components, wires, s.psu, s.fg, s.dmm, s.scope);
       set({
         past,
         future: [],
         wires,
         selectedWireId: s.selectedWireId === id ? null : s.selectedWireId,
         simulation,
+        diagnostics,
       });
+    },
+
+    applyDiagnosticFix: (fix) => {
+      const s = get();
+      if (fix.kind === 'enable_psu') {
+        s.updatePsu({ enabled: true });
+        s.pushToast('success', 'Applied fix: Power supply output enabled.');
+      } else if (fix.kind === 'rotate_component' && fix.componentId) {
+        const ok = s.rotateComponent(fix.componentId);
+        if (ok) s.pushToast('success', 'Applied fix: Component rotated.');
+      } else if (fix.kind === 'connect_gnd' && fix.fromHole && fix.toHole) {
+        const w = s.addWire(fix.fromHole, fix.toHole, '#1e293b', 'GND Fix');
+        if (w) s.pushToast('success', 'Applied fix: Connected missing GND wire.');
+      } else if (fix.kind === 'remove_wire' && fix.wireId) {
+        s.removeWire(fix.wireId);
+        s.pushToast('success', 'Applied fix: Removed conflicting wire.');
+      }
+    },
+
+    recordQuestCompletion: (questId) => {
+      const s = get();
+      const next = Array.from(new Set([...s.completedQuests, questId]));
+      safeSaveJson(STORAGE_QUESTS_KEY, next);
+      set({ completedQuests: next });
+    },
+
+    updateProjectMetadata: (patch) =>
+      set((s) => ({ projectMetadata: { ...s.projectMetadata, ...patch } })),
+
+    openSharedPreview: (payload) => set({ sharedPreviewProject: payload }),
+
+    cloneSharedPreview: () => {
+      const s = get();
+      if (!s.sharedPreviewProject) return;
+      const p = s.sharedPreviewProject;
+      const past = pushHistory();
+      const circuitPatch = buildCircuitPatch(p.components, p.wires, p.psu, p.fg, p.dmm, p.scope, p.myrio, 'independent', s.activeExperimentId);
+      set({
+        past,
+        future: [],
+        workspaceView: 'bench',
+        workMode: 'independent',
+        psu: p.psu,
+        fg: p.fg,
+        dmm: p.dmm,
+        scope: p.scope,
+        myrio: p.myrio,
+        projectMetadata: p.metadata,
+        sharedPreviewProject: null,
+        ...circuitPatch,
+      });
+      if (typeof window !== 'undefined' && window.location.hash.includes('project=')) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      s.pushToast('success', `Cloned shared project "${p.metadata.title}" into your workspace.`);
+    },
+
+    dismissSharedPreview: () => {
+      if (typeof window !== 'undefined' && window.location.hash.includes('project=')) {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      set({ sharedPreviewProject: null });
+    },
+
+    restoreAutosaveDraft: () => {
+      const s = get();
+      if (!s.autosaveDraft) return;
+      const d = s.autosaveDraft;
+      const circuitPatch = buildCircuitPatch(d.components, d.wires, d.psu, d.fg, d.dmm, d.scope, s.myrio, d.workMode, d.experimentId);
+      set({
+        activeExperimentId: d.experimentId,
+        workMode: d.workMode,
+        psu: d.psu,
+        fg: d.fg,
+        dmm: d.dmm,
+        scope: d.scope,
+        autosaveDraft: null,
+        ...circuitPatch,
+      });
+      s.pushToast('success', 'Restored your previous autosaved workbench session.');
+    },
+
+    discardAutosaveDraft: () => {
+      try {
+        localStorage.removeItem(STORAGE_AUTOSAVE_KEY);
+      } catch {
+        // ignore
+      }
+      set({ autosaveDraft: null });
     },
 
     undo: () => {
@@ -1148,12 +1692,19 @@ export const useLabStore = create<LabState>((set, get) => {
       const currentSnap: CircuitSnapshot = {
         components: JSON.parse(JSON.stringify(s.components)),
         wires: JSON.parse(JSON.stringify(s.wires)),
+        dmm: JSON.parse(JSON.stringify(s.dmm)),
+        scope: JSON.parse(JSON.stringify(s.scope)),
       };
-      const circuitPatch = buildCircuitPatch(prev.components, prev.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const nextDmm = prev.dmm ?? s.dmm;
+      const nextScope = prev.scope ?? s.scope;
+      const circuitPatch = buildCircuitPatch(prev.components, prev.wires, s.psu, s.fg, nextDmm, nextScope, s.myrio);
       set({
         past: s.past.slice(0, -1),
         future: [currentSnap, ...s.future.slice(0, 29)],
         dragSession: null,
+        wireDragSession: null,
+        dmm: nextDmm,
+        scope: nextScope,
         ...circuitPatch,
       });
     },
@@ -1165,12 +1716,19 @@ export const useLabStore = create<LabState>((set, get) => {
       const currentSnap: CircuitSnapshot = {
         components: JSON.parse(JSON.stringify(s.components)),
         wires: JSON.parse(JSON.stringify(s.wires)),
+        dmm: JSON.parse(JSON.stringify(s.dmm)),
+        scope: JSON.parse(JSON.stringify(s.scope)),
       };
-      const circuitPatch = buildCircuitPatch(next.components, next.wires, s.psu, s.fg, s.dmm, s.scope, s.myrio);
+      const nextDmm = next.dmm ?? s.dmm;
+      const nextScope = next.scope ?? s.scope;
+      const circuitPatch = buildCircuitPatch(next.components, next.wires, s.psu, s.fg, nextDmm, nextScope, s.myrio);
       set({
         past: [...s.past, currentSnap],
         future: s.future.slice(1),
         dragSession: null,
+        wireDragSession: null,
+        dmm: nextDmm,
+        scope: nextScope,
         ...circuitPatch,
       });
     },
@@ -1179,14 +1737,16 @@ export const useLabStore = create<LabState>((set, get) => {
       const s = get();
       const psu = { ...s.psu, ...patch };
       const simulation = recompute(s.components, s.wires, psu, s.fg, s.dmm, s.scope, s.myrio);
-      set({ psu, simulation });
+      const diagnostics = computeDiagnostics(s.components, s.wires, psu, simulation);
+      set({ psu, simulation, diagnostics });
     },
 
     updateFg: (patch) => {
       const s = get();
       const fg = { ...s.fg, ...patch };
       const simulation = recompute(s.components, s.wires, s.psu, fg, s.dmm, s.scope, s.myrio);
-      set({ fg, simulation });
+      const diagnostics = computeDiagnostics(s.components, s.wires, s.psu, simulation);
+      set({ fg, simulation, diagnostics });
     },
 
     updateDmm: (patch) => {
